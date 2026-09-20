@@ -1,0 +1,21 @@
+[package]
+name = "jotacomp"
+version = "0.1.0"
+edition = "2021"
+description = "Static-config X11 compositor: 1:1 port of the jotacomp picom fork with picom.conf compiled in"
+license = "MIT AND MPL-2.0"
+
+[dependencies]
+# X protocol. XCBConnection wraps the xcb_connection_t obtained from Xlib so GLX
+# (which needs a Display*) and xcb share one connection, exactly like picom does.
+x11rb = { version = "0.13", features = ["allow-unsafe-code", "composite", "damage", "shape", "xfixes", "randr", "render", "sync", "present", "dri3", "dpms"] }
+glow = "0.16"
+slotmap = "1"
+log = "0.4"
+env_logger = "0.11"
+libc = "0.2"
+
+[profile.release]
+debug = 1
+lto = "thin"
+codegen-units = 4

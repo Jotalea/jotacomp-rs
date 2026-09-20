@@ -1,0 +1,76 @@
+jotacomp (Rust rewrite): NOTICE
+================================
+
+This program is a port of the C compositor in the parent directory: the jotacomp fork of
+picom, which itself descends from compton and xcompmgr. It is NOT a clean-room
+implementation. It was written by reading that C source and translating its logic, names,
+shaders, constants and behaviour, including its quirks. The Rust files are therefore
+derivative works of the C files listed below and are subject to their licenses.
+
+License summary
+---------------
+The upstream tree declares "MIT AND MPL-2.0" (../LICENSE.spdx). Which license applies is
+decided per file by the SPDX header of each C file. This program is distributed under the
+same combination. The full texts are in LICENSES/MIT and LICENSES/MPL-2.0. Every Rust source
+file carries an SPDX header naming the licenses of the C files it derives from.
+
+- MIT-derived files may be redistributed under other terms, including proprietary ones, as
+  long as the copyright notices below and the MIT permission notice stay with all copies or
+  substantial portions.
+- MPL-2.0-derived files must stay under MPL-2.0 and their source must remain available to
+  recipients. MPL-2.0 is file-level copyleft: other files in a larger work are not affected.
+- Files that mix both origins are declared "MIT AND MPL-2.0", meaning the MPL-2.0 conditions
+  apply to them.
+
+Upstream copyright holders (from the C sources and ../COPYING)
+--------------------------------------------------------------
+  Copyright (c) 2003 Keith Packard (xcompmgr)
+  Copyright (c) 2011-2013 Christopher Jeffrey (compton)
+  Copyright (c) 2012-2014 Richard Grenville <pyxlcy@gmail.com>
+  Copyright (c) 2018- Yuxuan Shui <yshuiv7@gmail.com> and picom contributors
+  Further contributors are listed in CONTRIBUTORS.picom. The upstream statement is COPYING.picom.
+
+The window animation code (spring model, zoom, the animation options) comes from picom
+forks that this repository is based on. Its authors are not identifiable from this
+repository's history: the code arrives through squashed sync commits by Arda Atci, and
+source comments name "dccsillag". Its license could not be verified from the repository;
+it sits in files with MIT headers (src/win.c, src/picom.c). Confirm the provenance and the
+original license with those authors before any relicensing.
+
+Derivation table (Rust file: C sources and their declared license)
+-------------------------------------------------------------------
+  src/main.rs            src/picom.c (MIT)
+  src/config.rs          src/config.c (MIT); src/backend/backend_common.c (MPL-2.0)
+  src/rules.rs           src/c2.c (MIT); src/config.c (MIT)
+  src/win.rs             src/win.c, src/win.h (MIT); src/win_defs.h (no header)
+  src/anim.rs            src/win.c (MIT)
+  src/session.rs         src/picom.c, src/win.c (MIT); src/x.c, src/event.c (MPL-2.0)
+  src/events.rs          src/event.c (MPL-2.0)
+  src/paint.rs           src/picom.c (MIT); src/backend/backend.c (MPL-2.0)
+  src/spike.rs           src/picom.c (MIT)
+  src/ffi/mod.rs         src/picom.c (MIT); system GL/GLX headers
+  src/render/mod.rs      src/backend/gl/glx.c (MIT); src/backend/gl/gl_common.c (MPL-2.0)
+  src/render/shaders.rs  src/backend/gl/shaders.c (no header), copied nearly verbatim
+  src/render/blur.rs     src/backend/gl/blur.c (no header); src/backend/backend_common.c (MPL-2.0)
+  src/x/mod.rs           src/picom.c (MIT)
+  src/x/atoms.rs         src/atom.h (no header); src/common.h (MIT)
+  src/x/props.rs         src/x.c (MPL-2.0)
+  src/x/visual.rs        src/x.c (MPL-2.0)
+  notes/                 quotes C source verbatim from the files above; the same licenses apply
+"no header" means the C file has no SPDX identifier. Those files fall under the repository
+default declared in ../LICENSE.spdx (MIT AND MPL-2.0); a lawyer or the upstream author would
+have to say which one actually governs them.
+
+Original files
+--------------
+src/region.rs, src/bin/testclient.rs and tests/ were written for this project and contain no
+upstream code. They are marked MIT as a placeholder. The copyright holder may relicense them.
+The "Copyright (c) 2026 Jotalea" line on every Rust file is likewise a placeholder to be
+confirmed by the owner.
+
+Third-party crates
+------------------
+See THIRD_PARTY.md and THIRD_PARTY_LICENSES.txt. All are permissive. The license text file
+must accompany binary redistributions.
+
+This file is a good-faith description of provenance, not legal advice.

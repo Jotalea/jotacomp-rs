@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=jotacomp
+GenericName=X compositor
+Comment=X compositor with a compiled-in configuration
+Categories=Utility;
+Keywords=compositor;composite manager;window effects;transparency;opacity;
+TryExec=jotacomp
+Exec=jotacomp
+StartupNotify=false
+Terminal=false
+NoDisplay=false

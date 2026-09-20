@@ -1,0 +1,49 @@
+# Maintainer: Jotalea
+# Static-config X11 compositor: Rust port of the jotacomp picom fork with picom.conf compiled in.
+pkgname=jotacomp
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="X11 compositor with the jotacomp picom fork's behaviour and its picom.conf compiled in"
+arch=('x86_64')
+url="https://github.com/Jotalea/jotacomp"
+license=('MIT' 'MPL-2.0')
+depends=('libx11' 'libxcb' 'libgl' 'mesa')
+makedepends=('cargo' 'git')
+provides=('jotacomp')
+conflicts=('jotacomp')
+# build from the checkout this PKGBUILD lives in (rewrite/pkg/PKGBUILD -> rewrite/)
+_srcdir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+prepare() {
+  cd "$_srcdir"
+  cargo fetch --locked
+}
+
+build() {
+  cd "$_srcdir"
+  cargo build --release --locked
+}
+
+check() {
+  cd "$_srcdir"
+  cargo test --release --locked
+}
+
+package() {
+  cd "$_srcdir"
+  install -Dm755 target/release/jotacomp "$pkgdir/usr/bin/jotacomp"
+  install -Dm755 target/release/testclient "$pkgdir/usr/lib/jotacomp/testclient"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/jotacomp/README.md"
+  install -Dm644 NOTES.md "$pkgdir/usr/share/doc/jotacomp/NOTES.md"
+  install -Dm644 LICENSES/MIT "$pkgdir/usr/share/licenses/jotacomp/MIT"
+  install -Dm644 LICENSES/MPL-2.0 "$pkgdir/usr/share/licenses/jotacomp/MPL-2.0"
+  install -Dm644 NOTICE "$pkgdir/usr/share/licenses/jotacomp/NOTICE"
+  install -Dm644 COPYING.picom "$pkgdir/usr/share/licenses/jotacomp/COPYING.picom"
+  install -Dm644 CONTRIBUTORS.picom "$pkgdir/usr/share/licenses/jotacomp/CONTRIBUTORS.picom"
+  install -Dm644 THIRD_PARTY.md "$pkgdir/usr/share/licenses/jotacomp/THIRD_PARTY.md"
+  install -Dm644 THIRD_PARTY_LICENSES.txt "$pkgdir/usr/share/licenses/jotacomp/THIRD_PARTY_LICENSES.txt"
+  # Desktop integration, the same two locations picom uses (meson.build:75-76): a menu
+  # entry and an XDG autostart entry.
+  install -Dm644 pkg/jotacomp.desktop "$pkgdir/usr/share/applications/jotacomp.desktop"
+  install -Dm644 pkg/jotacomp.desktop "$pkgdir/etc/xdg/autostart/jotacomp.desktop"
+}
