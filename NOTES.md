@@ -131,6 +131,36 @@ max-viewport ortho; `back_fbo` RGB8 never cleared (only damaged rects are rewrit
 window textures NEAREST/REPEAT; TFP bound once per pixmap with `GLX_FRONT_LEFT_EXT`; swap
 interval MESA→SGI→EXT.
 
+### 2.11 OpenGL 2.1 fallback (`Profile::Compat21`)
+Context creation tries 3.3 core, then 2.1 through `glXCreateContextAttribsARB` (no profile
+mask: it is only defined for 3.2+), then `glXCreateNewContext` when `GLX_ARB_create_context`
+is missing; `JOTACOMP_GL_COMPAT=1` skips the 3.3 attempt. The Core33 path is byte-for-byte the
+old one (VAO, `GL_RED` masks, `GL_CLAMP_TO_BORDER`, `DRAW_FRAMEBUFFER`, verbatim 330 shaders).
+Compat21 differs only in what GL 2.1 / GLES-class hardware cannot do, and each substitution
+is pixel-identical (verified: Xephyr/llvmpipe screenshots of the same scene under Core33,
+forced Compat21, and `MESA_GL_VERSION_OVERRIDE=2.1` compare with AE = 0):
+- `shaders_compat.rs`: GLSL 1.20. `texelFetch(tex, ivec2(p))` → `texture2D(tex, p / size)` on a
+  NEAREST texture (same texel at pixel centres); `textureSize` → `tex_size`/`mask_size`
+  uniforms; `layout(location)` → `glBindAttribLocation`; `out_color` → `gl_FragColor`. The
+  sampler coordinate `uv` is computed in the vertex shader (`uv_scale` folds `pixel_norm`
+  and the `2/scale`, `1/(2 scale)` blur factors) so the fragment stage never multiplies
+  pixel coordinates — Mali-400/450 fragment ALUs are fp16 only.
+- No VAO: `Geometry::bind_for_draw` re-specifies the attribute pointers before each draw.
+- Masks are RGBA (rendering into a single-channel attachment is not guaranteed complete on
+  2.1; `.r` is read as before) and CLAMP_TO_EDGE; the transparent-black border of
+  `GL_CLAMP_TO_BORDER` is emulated in `mask_factor()` when `mask_has_border` is set (only
+  `make_mask` images; the 1×1 default mask keeps REPEAT semantics).
+- Window textures clamp instead of repeating (nothing samples outside; NPOT + REPEAT is a
+  software path on GMA/R300/Mali).
+- The `brightness` sampler unit gets an explicit 1×1 black texture (Core33 samples an unbound
+  unit as (0,0,0,1); the fallback does the same on purpose rather than by accident).
+- `present` toggles the back texture to NEAREST for the blit and back to LINEAR (the first
+  Kawase downsample pass relies on bilinear taps).
+Requirements: GL 2.1, `GL_ARB_framebuffer_object` (Mesa exposes it on every gallium driver,
+including lima), `GLX_EXT_texture_from_pixmap`. `GL_ARB_texture_non_power_of_two` absent
+only logs a warning. Not attempted: GLES 2.0 over EGL — lima exposes desktop GL 2.1 through
+GLX on Xorg, so the same code path serves Mali-400/450.
+
 ## 3. Intentional deviations (documented, believed invisible)
 
 1. **`lerp` applied to every rect** in `compose`, not only the first (`gl_common.c:578-583`

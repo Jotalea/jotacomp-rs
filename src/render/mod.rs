@@ -17,6 +17,7 @@
 
 pub mod blur;
 pub mod shaders;
+pub mod shaders_compat;
 
 use crate::ffi::{self, GLXContext, GLXFBConfig, GLXPixmap};
 use crate::region::{Rect, Region};
@@ -32,6 +33,92 @@ const GL_BGR: u32 = 0x80E0;
 
 #[derive(Debug)]
 pub struct GlError(pub String);
+
+/// Which GL feature level the renderer runs on. Chosen once at context creation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Profile {
+    /// OpenGL 3.3 core with the verbatim picom shaders (`shaders.rs`). The default.
+    Core33,
+    /// OpenGL 2.1 + `GL_ARB_framebuffer_object`, GLSL 1.20 (`shaders_compat.rs`): no vertex
+    /// array objects, no `GL_RED` render targets, no `GL_CLAMP_TO_BORDER`. Taken when a 3.3
+    /// core context cannot be created (GMA/Ironlake, R300–R500, GeForce 6/7, Mali-400/450
+    /// through Mesa's lima) or when `JOTACOMP_GL_COMPAT` is set.
+    Compat21,
+}
+
+/// One vertex buffer + index buffer pair with the layout every draw uses:
+/// `[x, y]` or `[x, y, u, v]` as `GL_INT`, converted to float. On `Core33` the attribute
+/// state lives in a VAO; on `Compat21` it is global and re-specified before each draw.
+#[derive(Clone, Copy)]
+pub(super) struct Geometry {
+    vao: Option<glow::VertexArray>,
+    vbo: glow::Buffer,
+    ibo: glow::Buffer,
+}
+
+impl Geometry {
+    unsafe fn new(gl: &glow::Context, profile: Profile) -> Result<Geometry, GlError> {
+        let vao = match profile {
+            Profile::Core33 => Some(gl.create_vertex_array().map_err(GlError)?),
+            Profile::Compat21 => None,
+        };
+        Ok(Geometry { vao, vbo: gl.create_buffer().map_err(GlError)?, ibo: gl.create_buffer().map_err(GlError)? })
+    }
+
+    /// Bind for uploading new vertex data: after `buffer_data` the caller runs `set_layout`.
+    unsafe fn bind_for_upload(&self, gl: &glow::Context) {
+        if let Some(v) = self.vao {
+            gl.bind_vertex_array(Some(v));
+        }
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.ibo));
+    }
+
+    /// Enable and point the attributes at the currently bound `vbo`.
+    unsafe fn set_layout(gl: &glow::Context, with_texcoord: bool) {
+        gl.enable_vertex_attrib_array(0);
+        if with_texcoord {
+            gl.enable_vertex_attrib_array(1);
+            // GL_INT converted to float (glVertexAttribPointer, not the I variant)
+            gl.vertex_attrib_pointer_f32(0, 2, glow::INT, false, 16, 0);
+            gl.vertex_attrib_pointer_f32(1, 2, glow::INT, false, 16, 8);
+        } else {
+            gl.vertex_attrib_pointer_f32(0, 2, glow::INT, false, 8, 0);
+        }
+    }
+
+    /// Re-select geometry that was uploaded earlier (the blur passes alternate between two).
+    unsafe fn bind_for_draw(&self, gl: &glow::Context, with_texcoord: bool) {
+        match self.vao {
+            Some(v) => gl.bind_vertex_array(Some(v)),
+            None => {
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.ibo));
+                Geometry::set_layout(gl, with_texcoord);
+            }
+        }
+    }
+
+    unsafe fn unbind(&self, gl: &glow::Context, with_texcoord: bool) {
+        gl.disable_vertex_attrib_array(0);
+        if with_texcoord {
+            gl.disable_vertex_attrib_array(1);
+        }
+        if self.vao.is_some() {
+            gl.bind_vertex_array(None);
+        }
+        gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+    }
+
+    unsafe fn destroy(self, gl: &glow::Context) {
+        if let Some(v) = self.vao {
+            gl.delete_vertex_array(v);
+        }
+        gl.delete_buffer(self.vbo);
+        gl.delete_buffer(self.ibo);
+    }
+}
 
 /// `struct gl_texture` + `struct backend_image` (`gl_common.h:81-92`, `backend_common.h`).
 pub struct Image {
@@ -74,9 +161,17 @@ struct WinShader {
     mask_offset: Option<glow::UniformLocation>,
     mask_inverted: Option<glow::UniformLocation>,
     mask_corner_radius: Option<glow::UniformLocation>,
+    // Compat21 only (None on Core33, where the shader uses textureSize/texelFetch)
+    tex_size: Option<glow::UniformLocation>,
+    uv_scale: Option<glow::UniformLocation>,
+    mask_size: Option<glow::UniformLocation>,
+    mask_has_border: Option<glow::UniformLocation>,
 }
 
 pub struct Renderer {
+    pub(super) profile: Profile,
+    /// `GL_DRAW_FRAMEBUFFER` on Core33, `GL_FRAMEBUFFER` on Compat21 (the former is GL 3.0).
+    pub(super) fb_target: u32,
     pub(super) gl: glow::Context,
     dpy: *mut ffi::Display,
     screen: c_int,
@@ -96,12 +191,14 @@ pub struct Renderer {
     pub(super) back_texture: glow::Texture,
     back_format: u32,
     pub(super) default_mask_texture: glow::Texture,
+    /// Compat21: 1×1 opaque black bound to the `brightness` sampler unit. On Core33 that unit
+    /// has no texture and samples as (0,0,0,1); this makes the fallback do the same explicitly.
+    black_texture: Option<glow::Texture>,
     win_shader: WinShader,
     fill_prog: glow::Program,
     fill_color_loc: Option<glow::UniformLocation>,
     present_prog: glow::Program,
-    vao: glow::VertexArray,
-    bo: [glow::Buffer; 2],
+    geom: Geometry,
     fbconfig_cache: HashMap<Visualid, Option<FbConfigInfo>>,
     blur_ctx: Option<blur::BlurContext>,
     projection: [f32; 16],
@@ -123,27 +220,33 @@ impl Renderer {
         if !has_ext(&exts, "GLX_EXT_texture_from_pixmap") {
             return Err(GlError("GLX_EXT_texture_from_pixmap missing".into()));
         }
-        if !has_ext(&exts, "GLX_ARB_create_context") {
-            return Err(GlError("GLX_ARB_create_context missing".into()));
-        }
+        let has_create_context = has_ext(&exts, "GLX_ARB_create_context");
         let has_robustness = has_ext(&exts, "GLX_ARB_create_context_robustness");
+        // `JOTACOMP_GL_COMPAT=1` skips the 3.3 core attempt (testing the fallback on modern GPUs).
+        let force_compat = std::env::var_os("JOTACOMP_GL_COMPAT").is_some_and(|v| !v.is_empty() && v != "0");
         // SAFETY: names/signatures match glxext.h.
         let (create_ctx, bind_tex_image, release_tex_image) = unsafe {
             (
-                ffi::get_proc::<ffi::PfnCreateContextAttribsArb>("glXCreateContextAttribsARB"),
+                if has_create_context {
+                    ffi::get_proc::<ffi::PfnCreateContextAttribsArb>("glXCreateContextAttribsARB")
+                } else {
+                    None
+                },
                 ffi::get_proc::<ffi::PfnBindTexImageExt>("glXBindTexImageEXT"),
                 ffi::get_proc::<ffi::PfnReleaseTexImageExt>("glXReleaseTexImageEXT"),
             )
         };
-        let create_ctx = create_ctx.ok_or_else(|| GlError("no glXCreateContextAttribsARB".into()))?;
         let bind_tex_image = bind_tex_image.ok_or_else(|| GlError("no glXBindTexImageEXT".into()))?;
         let release_tex_image =
             release_tex_image.ok_or_else(|| GlError("no glXReleaseTexImageEXT".into()))?;
 
         // Context FBConfig: first config whose GLX_VISUAL_ID is the root visual
-        // (`glx.c:295-328`). 3.3 core, direct, robustness reset strategy when available.
+        // (`glx.c:295-328`). Direct, robustness reset strategy when available. Tried in order:
+        // 3.3 core (the C's only choice), then 2.1 through the same entry point, then the
+        // GLX 1.3 `glXCreateNewContext` for drivers without GLX_ARB_create_context at all.
+        // Each failed attempt raises an async GLXBadFBConfig that `ffi::xerror` swallows.
         let root_visual = x.screen().root_visual;
-        let ctx = unsafe {
+        let (ctx, profile) = unsafe {
             // SAFETY: dpy valid; cfg list freed with XFree after use.
             let mut n = 0;
             let cfgs = ffi::glXGetFBConfigs(dpy, screen, &mut n);
@@ -151,6 +254,7 @@ impl Renderer {
                 return Err(GlError("glXGetFBConfigs failed".into()));
             }
             let mut ctx: GLXContext = std::ptr::null_mut();
+            let mut profile = Profile::Core33;
             for i in 0..n as usize {
                 let cfg = *cfgs.add(i);
                 let mut vid = 0;
@@ -160,22 +264,48 @@ impl Renderer {
                 if vid as u32 != root_visual {
                     continue;
                 }
-                let mut attrs = [
-                    ffi::GLX_CONTEXT_MAJOR_VERSION_ARB,
-                    3,
-                    ffi::GLX_CONTEXT_MINOR_VERSION_ARB,
-                    3,
-                    ffi::GLX_CONTEXT_PROFILE_MASK_ARB,
-                    ffi::GLX_CONTEXT_CORE_PROFILE_BIT_ARB,
-                    0,
-                    0,
-                    0,
-                ];
-                if has_robustness {
-                    attrs[6] = ffi::GLX_CONTEXT_RESET_NOTIFICATION_STRATEGY_ARB;
-                    attrs[7] = ffi::GLX_LOSE_CONTEXT_ON_RESET_ARB;
+                if let Some(create_ctx) = create_ctx {
+                    if !force_compat {
+                        let mut attrs = [
+                            ffi::GLX_CONTEXT_MAJOR_VERSION_ARB,
+                            3,
+                            ffi::GLX_CONTEXT_MINOR_VERSION_ARB,
+                            3,
+                            ffi::GLX_CONTEXT_PROFILE_MASK_ARB,
+                            ffi::GLX_CONTEXT_CORE_PROFILE_BIT_ARB,
+                            0,
+                            0,
+                            0,
+                        ];
+                        if has_robustness {
+                            attrs[6] = ffi::GLX_CONTEXT_RESET_NOTIFICATION_STRATEGY_ARB;
+                            attrs[7] = ffi::GLX_LOSE_CONTEXT_ON_RESET_ARB;
+                        }
+                        ctx = create_ctx(dpy, cfg, std::ptr::null_mut(), 1, attrs.as_ptr());
+                    }
+                    if ctx.is_null() {
+                        // No profile mask: it is only defined for 3.2+ requests.
+                        let mut attrs = [
+                            ffi::GLX_CONTEXT_MAJOR_VERSION_ARB,
+                            2,
+                            ffi::GLX_CONTEXT_MINOR_VERSION_ARB,
+                            1,
+                            0,
+                            0,
+                            0,
+                        ];
+                        if has_robustness {
+                            attrs[4] = ffi::GLX_CONTEXT_RESET_NOTIFICATION_STRATEGY_ARB;
+                            attrs[5] = ffi::GLX_LOSE_CONTEXT_ON_RESET_ARB;
+                        }
+                        ctx = create_ctx(dpy, cfg, std::ptr::null_mut(), 1, attrs.as_ptr());
+                        profile = Profile::Compat21;
+                    }
                 }
-                ctx = create_ctx(dpy, cfg, std::ptr::null_mut(), 1, attrs.as_ptr());
+                if ctx.is_null() {
+                    ctx = ffi::glXCreateNewContext(dpy, cfg, ffi::GLX_RGBA_TYPE, std::ptr::null_mut(), 1);
+                    profile = Profile::Compat21;
+                }
                 break;
             }
             ffi::XFree(cfgs as *mut _);
@@ -186,7 +316,7 @@ impl Renderer {
                 ffi::glXDestroyContext(dpy, ctx);
                 return Err(GlError("glXMakeCurrent failed".into()));
             }
-            ctx
+            (ctx, profile)
         };
         // SAFETY: the context is current; loader resolves through glXGetProcAddress.
         let gl = unsafe {
@@ -239,10 +369,31 @@ impl Renderer {
 
         // ---- gl_init (`gl_common.c:811-959`)
         let (width, height) = (x.root_width as i32, x.root_height as i32);
+        let fb_target = match profile {
+            Profile::Core33 => glow::DRAW_FRAMEBUFFER,
+            Profile::Compat21 => glow::FRAMEBUFFER,
+        };
         unsafe {
             let vendor = gl.get_parameter_string(glow::VENDOR);
             let is_nvidia = vendor == "NVIDIA Corporation";
-            log::info!("GL vendor: {vendor}, renderer: {}", gl.get_parameter_string(glow::RENDERER));
+            log::info!(
+                "GL vendor: {vendor}, renderer: {}, version: {}, profile: {profile:?}",
+                gl.get_parameter_string(glow::RENDERER),
+                gl.get_parameter_string(glow::VERSION)
+            );
+            if profile == Profile::Compat21 {
+                let v = gl.version();
+                let gl_exts = gl.supported_extensions();
+                if v.major < 3 && !gl_exts.contains("GL_ARB_framebuffer_object") {
+                    return Err(GlError("OpenGL 2.1 fallback needs GL_ARB_framebuffer_object".into()));
+                }
+                if v.major < 2 {
+                    return Err(GlError(format!("OpenGL {}.{} is too old (need 2.1)", v.major, v.minor)));
+                }
+                if v.major < 3 && !gl_exts.contains("GL_ARB_texture_non_power_of_two") {
+                    log::warn!("GL_ARB_texture_non_power_of_two missing: window textures may fall back to software");
+                }
+            }
 
             gl.disable(glow::DEPTH_TEST);
             gl.depth_mask(false);
@@ -274,27 +425,58 @@ impl Renderer {
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
             gl.bind_texture(glow::TEXTURE_2D, None);
 
-            let default_mask_texture = new_texture(&gl)?;
+            // 1×1 white mask (`gl_common.c:895-905`): GL_RED on 3.3, RGBA on the fallback
+            let (mask_ifmt, mask_fmt) = mask_format(profile);
+            let default_mask_texture = new_texture(&gl, profile)?;
             gl.bind_texture(glow::TEXTURE_2D, Some(default_mask_texture));
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                glow::RED as i32,
+                mask_ifmt as i32,
                 1,
                 1,
                 0,
-                glow::RED,
+                mask_fmt,
                 glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(&[0xffu8])),
+                glow::PixelUnpackData::Slice(Some(&[0xffu8; 4][..if mask_fmt == glow::RED { 1 } else { 4 }])),
             );
             gl.bind_texture(glow::TEXTURE_2D, None);
+            let black_texture = match profile {
+                Profile::Core33 => None,
+                Profile::Compat21 => {
+                    let t = new_texture(&gl, profile)?;
+                    gl.bind_texture(glow::TEXTURE_2D, Some(t));
+                    gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        glow::RGBA as i32,
+                        1,
+                        1,
+                        0,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(&[0, 0, 0, 0xff])),
+                    );
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                    Some(t)
+                }
+            };
 
             // window shader: vertex_shader + (win_shader_glsl, masking_glsl, win_shader_default)
-            let prog = create_program(
-                &gl,
-                &[shaders::VERTEX_SHADER],
-                &[shaders::WIN_SHADER_GLSL, shaders::MASKING_GLSL, shaders::WIN_SHADER_DEFAULT],
-            )?;
+            let prog = match profile {
+                Profile::Core33 => create_program(
+                    &gl,
+                    &[shaders::VERTEX_SHADER],
+                    &[shaders::WIN_SHADER_GLSL, shaders::MASKING_GLSL, shaders::WIN_SHADER_DEFAULT],
+                    &[],
+                )?,
+                Profile::Compat21 => create_program(
+                    &gl,
+                    &[shaders_compat::VERTEX_SHADER],
+                    &[shaders_compat::WIN_SHADER_GLSL, shaders_compat::MASKING_GLSL, shaders_compat::WIN_SHADER_DEFAULT],
+                    WIN_ATTRIBS,
+                )?,
+            };
             let u = |name: &str| gl.get_uniform_location(prog, name);
             let win_shader = WinShader {
                 prog,
@@ -310,12 +492,28 @@ impl Renderer {
                 mask_offset: u("mask_offset"),
                 mask_inverted: u("mask_inverted"),
                 mask_corner_radius: u("mask_corner_radius"),
+                tex_size: u("tex_size"),
+                uv_scale: u("uv_scale"),
+                mask_size: u("mask_size"),
+                mask_has_border: u("mask_has_border"),
             };
             gl.use_program(Some(prog));
             gl.uniform_matrix_4_f32_slice(u("projection").as_ref(), false, &projection);
+            if profile == Profile::Compat21 {
+                // `uniform float scale = 1.0` in the 330 source; GLSL 1.20 sets it here
+                gl.uniform_1_f32(u("scale").as_ref(), 1.0);
+            }
             gl.use_program(None);
 
-            let fill_prog = create_program(&gl, &[shaders::FILL_VERT], &[shaders::FILL_FRAG])?;
+            let fill_prog = match profile {
+                Profile::Core33 => create_program(&gl, &[shaders::FILL_VERT], &[shaders::FILL_FRAG], &[])?,
+                Profile::Compat21 => create_program(
+                    &gl,
+                    &[shaders_compat::FILL_VERT],
+                    &[shaders_compat::FILL_FRAG],
+                    &[(shaders_compat::ATTRIB_COORD, "in_coord")],
+                )?,
+            };
             let fill_color_loc = gl.get_uniform_location(fill_prog, "color");
             gl.use_program(Some(fill_prog));
             gl.uniform_matrix_4_f32_slice(
@@ -325,8 +523,15 @@ impl Renderer {
             );
             gl.use_program(None);
 
-            let present_prog =
-                create_program(&gl, &[shaders::PRESENT_VERTEX_SHADER], &[shaders::DUMMY_FRAG])?;
+            let present_prog = match profile {
+                Profile::Core33 => create_program(&gl, &[shaders::PRESENT_VERTEX_SHADER], &[shaders::DUMMY_FRAG], &[])?,
+                Profile::Compat21 => create_program(
+                    &gl,
+                    &[shaders_compat::PRESENT_VERT],
+                    &[shaders_compat::DUMMY_FRAG],
+                    &[(shaders_compat::ATTRIB_COORD, "coord")],
+                )?,
+            };
             gl.use_program(Some(present_prog));
             gl.uniform_1_i32(gl.get_uniform_location(present_prog, "tex").as_ref(), 0);
             gl.uniform_matrix_4_f32_slice(
@@ -334,10 +539,13 @@ impl Renderer {
                 false,
                 &projection,
             );
+            if profile == Profile::Compat21 {
+                gl.uniform_2_f32(gl.get_uniform_location(present_prog, "tex_size").as_ref(), width as f32, height as f32);
+            }
             gl.use_program(None);
 
             // back buffer format: GL_RGB8 then GL_RGBA8 (`gl_common.c:921-939`)
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(back_fbo));
+            gl.bind_framebuffer(fb_target, Some(back_fbo));
             gl.draw_buffer(glow::COLOR_ATTACHMENT0);
             let mut back_format = 0;
             for fmt in [glow::RGB8, glow::RGBA8] {
@@ -355,29 +563,30 @@ impl Renderer {
                     glow::PixelUnpackData::Slice(None),
                 );
                 gl.framebuffer_texture_2d(
-                    glow::DRAW_FRAMEBUFFER,
+                    fb_target,
                     glow::COLOR_ATTACHMENT0,
                     glow::TEXTURE_2D,
                     Some(back_texture),
                     0,
                 );
-                if gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE {
+                if gl.check_framebuffer_status(fb_target) == glow::FRAMEBUFFER_COMPLETE {
                     log::info!("Using back buffer format {back_format:#x}");
                     break;
                 }
             }
-            if gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+            if gl.check_framebuffer_status(fb_target) != glow::FRAMEBUFFER_COMPLETE {
                 return Err(GlError("back framebuffer incomplete".into()));
             }
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+            gl.bind_framebuffer(fb_target, None);
 
-            let vao = gl.create_vertex_array().map_err(GlError)?;
-            let bo = [gl.create_buffer().map_err(GlError)?, gl.create_buffer().map_err(GlError)?];
+            let geom = Geometry::new(&gl, profile)?;
             check_err(&gl, "gl_init");
             // initialize_blur (picom.c:428-434): the context is created with DUAL_KAWASE always
-            let blur_ctx = if crate::config::BLUR_METHOD_ACTIVE { Some(blur::BlurContext::new(&gl, &projection)?) } else { None };
+            let blur_ctx = if crate::config::BLUR_METHOD_ACTIVE { Some(blur::BlurContext::new(&gl, profile, &projection)?) } else { None };
 
             Ok(Renderer {
+                profile,
+                fb_target,
                 gl,
                 dpy,
                 screen,
@@ -394,12 +603,12 @@ impl Renderer {
                 back_texture,
                 back_format,
                 default_mask_texture,
+                black_texture,
                 win_shader,
                 fill_prog,
                 fill_color_loc,
                 present_prog,
-                vao,
-                bo,
+                geom,
                 fbconfig_cache: HashMap::new(),
                 blur_ctx,
                 projection,
@@ -564,7 +773,7 @@ impl Renderer {
             if glxpixmap == 0 {
                 return Err(GlError("glXCreatePixmap failed".into()));
             }
-            let texture = new_texture(&self.gl)?;
+            let texture = new_texture(&self.gl, self.profile)?;
             self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
             (self.bind_tex_image)(self.dpy, glxpixmap, ffi::GLX_FRONT_LEFT_EXT, std::ptr::null());
             self.gl.bind_texture(glow::TEXTURE_2D, None);
@@ -725,42 +934,37 @@ impl Renderer {
                     gl.uniform_1_f32(s.mask_corner_radius.as_ref(), 0.0);
                 }
             }
+            if self.profile == Profile::Compat21 {
+                gl.uniform_2_f32(s.tex_size.as_ref(), img.width as f32, img.height as f32);
+                gl.uniform_2_f32(s.uv_scale.as_ref(), 1.0 / img.width as f32, 1.0 / img.height as f32);
+                set_mask_geometry(gl, s.mask_size.as_ref(), s.mask_has_border.as_ref(), mask);
+            }
             gl.active_texture(glow::TEXTURE2);
             gl.bind_texture(glow::TEXTURE_2D, Some(mask_texture));
             gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.bind_texture(glow::TEXTURE_2D, self.black_texture);
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(img.texture));
 
-            gl.bind_vertex_array(Some(self.vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.bo[0]));
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.bo[1]));
+            self.geom.bind_for_upload(gl);
         }
         self.upload_i32(glow::ARRAY_BUFFER, &coord[..nrects * 16]);
         self.upload_u32(glow::ELEMENT_ARRAY_BUFFER, &indices[..nrects * 6]);
         unsafe {
             let gl = &self.gl;
-            gl.enable_vertex_attrib_array(0);
-            gl.enable_vertex_attrib_array(1);
-            // GL_INT converted to float (glVertexAttribPointer, not the I variant)
-            gl.vertex_attrib_pointer_f32(0, 2, glow::INT, false, 16, 0);
-            gl.vertex_attrib_pointer_f32(1, 2, glow::INT, false, 16, 8);
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.back_fbo));
+            Geometry::set_layout(gl, true);
+            gl.bind_framebuffer(self.fb_target, Some(self.back_fbo));
             gl.draw_elements(glow::TRIANGLES, (nrects * 6) as i32, glow::UNSIGNED_INT, 0);
 
-            gl.disable_vertex_attrib_array(0);
-            gl.disable_vertex_attrib_array(1);
-            gl.bind_vertex_array(None);
+            self.geom.unbind(gl, true);
             gl.active_texture(glow::TEXTURE2);
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, None);
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+            gl.bind_framebuffer(self.fb_target, None);
             gl.draw_buffer(glow::BACK);
-            gl.bind_buffer(glow::ARRAY_BUFFER, None);
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
             gl.use_program(None);
             check_err(&self.gl, "compose");
         }
@@ -794,23 +998,17 @@ impl Renderer {
             let gl = &self.gl;
             gl.use_program(Some(self.fill_prog));
             gl.uniform_4_f32(self.fill_color_loc.as_ref(), color[0], color[1], color[2], color[3]);
-            gl.bind_vertex_array(Some(self.vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.bo[0]));
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.bo[1]));
+            self.geom.bind_for_upload(gl);
         }
         self.upload_i32(glow::ARRAY_BUFFER, &coord);
         self.upload_u32(glow::ELEMENT_ARRAY_BUFFER, &indices);
         unsafe {
             let gl = &self.gl;
-            gl.enable_vertex_attrib_array(0);
-            gl.vertex_attrib_pointer_f32(0, 2, glow::INT, false, 8, 0);
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(target));
+            Geometry::set_layout(gl, false);
+            gl.bind_framebuffer(self.fb_target, Some(target));
             gl.draw_elements(glow::TRIANGLES, (nrects * 6) as i32, glow::UNSIGNED_INT, 0);
-            gl.disable_vertex_attrib_array(0);
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
-            gl.bind_vertex_array(None);
-            gl.bind_buffer(glow::ARRAY_BUFFER, None);
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+            gl.bind_framebuffer(self.fb_target, None);
+            self.geom.unbind(gl, false);
             gl.use_program(None);
             check_err(&self.gl, "fill");
         }
@@ -837,21 +1035,25 @@ impl Renderer {
                 let gl = &self.gl;
                 gl.use_program(Some(self.present_prog));
                 gl.bind_texture(glow::TEXTURE_2D, Some(self.back_texture));
-                gl.bind_vertex_array(Some(self.vao));
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.bo[0]));
-                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.bo[1]));
+                if self.profile == Profile::Compat21 {
+                    // The 330 shader texelFetches the back texture; texture2D must not filter.
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+                }
+                self.geom.bind_for_upload(gl);
             }
             self.upload_i32(glow::ARRAY_BUFFER, &coord);
             self.upload_u32(glow::ELEMENT_ARRAY_BUFFER, &indices);
             unsafe {
                 let gl = &self.gl;
-                gl.enable_vertex_attrib_array(0);
-                gl.vertex_attrib_pointer_f32(0, 2, glow::INT, false, 8, 0);
+                Geometry::set_layout(gl, false);
                 gl.draw_elements(glow::TRIANGLES, (nrects * 6) as i32, glow::UNSIGNED_INT, 0);
-                gl.disable_vertex_attrib_array(0);
-                gl.bind_vertex_array(None);
-                gl.bind_buffer(glow::ARRAY_BUFFER, None);
-                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+                self.geom.unbind(gl, false);
+                if self.profile == Profile::Compat21 {
+                    // back to LINEAR: the blur's first downsample pass relies on bilinear taps
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+                }
                 gl.bind_texture(glow::TEXTURE_2D, None);
                 gl.use_program(None);
             }
@@ -879,9 +1081,10 @@ impl Renderer {
             self.gl.delete_framebuffer(self.back_fbo);
             self.gl.delete_texture(self.back_texture);
             self.gl.delete_texture(self.default_mask_texture);
-            self.gl.delete_vertex_array(self.vao);
-            self.gl.delete_buffer(self.bo[0]);
-            self.gl.delete_buffer(self.bo[1]);
+            if let Some(t) = self.black_texture {
+                self.gl.delete_texture(t);
+            }
+            self.geom.destroy(&self.gl);
             ffi::glXMakeCurrent(self.dpy, 0, std::ptr::null_mut());
             ffi::glXDestroyContext(self.dpy, self.ctx);
         }
@@ -931,20 +1134,65 @@ pub(super) fn x_rect_to_coords(
     }
 }
 
-/// `gl_new_texture(GL_TEXTURE_2D)`: NEAREST / REPEAT.
-pub(super) unsafe fn new_texture(gl: &glow::Context) -> Result<glow::Texture, GlError> {
+/// Attribute bindings of the GLSL 1.20 window/blur vertex shader (`layout(location)` in 330).
+pub(super) const WIN_ATTRIBS: &[(u32, &str)] =
+    &[(shaders_compat::ATTRIB_COORD, "coord"), (shaders_compat::ATTRIB_TEXCOORD, "in_texcoord")];
+
+/// (internal format, format) of mask textures: single-channel on 3.3, RGBA on the fallback
+/// (GL 2.1 has no `GL_RED`, and rendering into a luminance attachment is not guaranteed).
+pub(super) fn mask_format(profile: Profile) -> (u32, u32) {
+    match profile {
+        Profile::Core33 => (glow::RED, glow::RED),
+        Profile::Compat21 => (glow::RGBA, glow::RGBA),
+    }
+}
+
+/// Compat21 uniforms that replace `textureSize(mask_tex)` and `GL_CLAMP_TO_BORDER`. Masks
+/// only ever come from `make_mask` (bordered); `None` is the 1×1 default mask.
+pub(super) unsafe fn set_mask_geometry(
+    gl: &glow::Context,
+    mask_size: Option<&glow::UniformLocation>,
+    mask_has_border: Option<&glow::UniformLocation>,
+    mask: Option<&Image>,
+) {
+    match mask {
+        Some(m) => {
+            gl.uniform_2_f32(mask_size, m.width as f32, m.height as f32);
+            gl.uniform_1_i32(mask_has_border, 1);
+        }
+        None => {
+            gl.uniform_2_f32(mask_size, 1.0, 1.0);
+            gl.uniform_1_i32(mask_has_border, 0);
+        }
+    }
+}
+
+/// `gl_new_texture(GL_TEXTURE_2D)`: NEAREST / REPEAT. The fallback clamps instead: nothing
+/// samples outside the texture, and NPOT textures with REPEAT are a software path on
+/// GMA/R300/Mali-class hardware.
+pub(super) unsafe fn new_texture(gl: &glow::Context, profile: Profile) -> Result<glow::Texture, GlError> {
     let t = gl.create_texture().map_err(GlError)?;
+    let wrap = match profile {
+        Profile::Core33 => glow::REPEAT,
+        Profile::Compat21 => glow::CLAMP_TO_EDGE,
+    };
     gl.bind_texture(glow::TEXTURE_2D, Some(t));
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, wrap as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, wrap as i32);
     gl.bind_texture(glow::TEXTURE_2D, None);
     Ok(t)
 }
 
 /// `gl_create_program_from_strv`: each string is its own shader object, all linked together.
-pub(super) unsafe fn create_program(gl: &glow::Context, verts: &[&str], frags: &[&str]) -> Result<glow::Program, GlError> {
+/// `attribs` are bound before linking (the GLSL 1.20 replacement for `layout(location)`).
+pub(super) unsafe fn create_program(
+    gl: &glow::Context,
+    verts: &[&str],
+    frags: &[&str],
+    attribs: &[(u32, &str)],
+) -> Result<glow::Program, GlError> {
     let prog = gl.create_program().map_err(GlError)?;
     let mut shaders = Vec::new();
     for (ty, srcs) in [(glow::VERTEX_SHADER, verts), (glow::FRAGMENT_SHADER, frags)] {
@@ -958,6 +1206,9 @@ pub(super) unsafe fn create_program(gl: &glow::Context, verts: &[&str], frags: &
             gl.attach_shader(prog, sh);
             shaders.push(sh);
         }
+    }
+    for (loc, name) in attribs {
+        gl.bind_attrib_location(prog, *loc, name);
     }
     gl.link_program(prog);
     if !gl.get_program_link_status(prog) {

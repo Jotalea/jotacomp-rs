@@ -8,6 +8,15 @@ an X11 compositor with the intentions of mimicking Hyprland, designed to run alo
 cd pkg/ && makepkg -si
 ```
 
+## hardware
+
+OpenGL 3.3 core is used when the driver offers it. Otherwise the renderer falls back to
+OpenGL 2.1 (+ `GL_ARB_framebuffer_object`) with GLSL 1.20 shaders that produce the same pixels:
+Intel GMA X3100 through Ironlake, Radeon R300–R500, GeForce 6/7, and Mali-400/450 through
+Mesa's `lima` driver on X11. Set `JOTACOMP_GL_COMPAT=1` to force the fallback on a modern GPU;
+`MESA_GL_VERSION_OVERRIDE=2.1 MESA_GLSL_VERSION_OVERRIDE=120` makes Mesa itself behave like a
+2.1 driver. The log line `profile: Core33` / `profile: Compat21` says which path is active.
+
 ## fork history
 
 jotacomp-rs (jotalea) is a rust rewrite of jotacomp (jotalea)

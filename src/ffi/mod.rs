@@ -166,6 +166,15 @@ extern "C" {
     pub fn glXDestroyPixmap(dpy: *mut Display, pixmap: GLXPixmap);
     pub fn glXMakeCurrent(dpy: *mut Display, drawable: GLXDrawable, ctx: GLXContext) -> Bool;
     pub fn glXDestroyContext(dpy: *mut Display, ctx: GLXContext);
+    /// GLX 1.3 legacy context creation: the highest version the driver offers, compatibility
+    /// profile. Used only when `GLX_ARB_create_context` is missing.
+    pub fn glXCreateNewContext(
+        dpy: *mut Display,
+        config: GLXFBConfig,
+        render_type: c_int,
+        share_list: GLXContext,
+        direct: Bool,
+    ) -> GLXContext;
     pub fn glXSwapBuffers(dpy: *mut Display, drawable: GLXDrawable);
     pub fn glXQueryDrawable(dpy: *mut Display, draw: GLXDrawable, attribute: c_int, value: *mut c_uint);
     pub fn glXGetProcAddress(name: *const u8) -> Option<unsafe extern "C" fn()>;
