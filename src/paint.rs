@@ -323,7 +323,9 @@ impl Session {
 
     /// `draw_callback_impl` (`picom.c:1445-1522`)
     pub fn draw_callback(&mut self) -> Result<(), String> {
+        self.perf.start();
         self.handle_pending_updates()?;
+        self.perf.after_updates();
         if self.first_frame {
             let keys: Vec<WinKey> = self.stack.iter().copied().filter(|k| self.wins[*k].managed()).collect();
             for k in keys {
@@ -336,6 +338,7 @@ impl Session {
         let mut animation_running = false;
         let was_redirected = self.redirected;
         let bottom = self.paint_preprocess(&mut fade_running, &mut animation_running);
+        self.perf.after_preprocess();
         if !was_redirected && self.redirected {
             log::debug!("Re-run draw_callback");
             return self.draw_callback();
@@ -389,8 +392,10 @@ impl Session {
         }
         let mut reg_damage = if ignore_damage { self.screen_reg.clone() } else { self.get_damage(!config::USE_DAMAGE) };
         if reg_damage.is_empty() {
+            self.perf.skipped += 1;
             return;
         }
+        self.renderer.as_mut().unwrap().begin_frame();
         // blur expands the damage/paint regions (backend.c:176-204)
         let reg_paint;
         if config::BLUR_METHOD_ACTIVE && !self.opts.no_effects {
@@ -441,7 +446,11 @@ impl Session {
         let n = self.damage_ring.len();
         self.damage_head = (self.damage_head + n - 1) % n;
         self.damage_ring[self.damage_head].clear();
-        self.renderer.as_mut().unwrap().present(&reg_damage);
+        self.perf.after_submit(reg_damage.area(), self.screen_reg.area());
+        let r = self.renderer.as_mut().unwrap();
+        r.present(&reg_damage);
+        let gpu_ns = r.gpu_ns.take();
+        self.perf.after_present(gpu_ns);
         if self.opts.fake_vsync_us > 0 {
             let now = get_time_us();
             if self.last_present_us != 0 && now - self.last_present_us < self.opts.fake_vsync_us {

@@ -44,6 +44,8 @@ pub struct DebugOpts {
     pub fake_vsync_us: i64,
     /// pretend the GPU context was lost just before frame N, to exercise the recovery path
     pub test_device_reset: u64,
+    /// log per-frame timings every 120 frames (`perf.rs`); also `JOTACOMP_PERF=1`
+    pub perf: bool,
 }
 
 /// `get_time_ms` (`picom.c:112`): CLOCK_MONOTONIC in ms.
@@ -70,6 +72,7 @@ pub struct Session {
     pub renderer: Option<Renderer>,
     pub rules: Rules,
     pub opts: DebugOpts,
+    pub perf: crate::perf::Perf,
 
     pub wins: SlotMap<WinKey, Win>,
     /// `ps->window_stack`: index 0 is the topmost window
@@ -205,7 +208,9 @@ impl Session {
         for t in [WinType::Unknown, WinType::Normal, WinType::Utility] {
             wintype_focus[t as usize] = false;
         }
+        let perf_on = opts.perf || std::env::var_os("JOTACOMP_PERF").is_some_and(|v| !v.is_empty() && v != "0");
         let mut s = Session {
+            perf: crate::perf::Perf::new(perf_on),
             last_present_us: 0,
             frames: 0,
             x,
@@ -1792,6 +1797,7 @@ impl Session {
             return Ok(());
         }
         self.grab_server()?;
+        self.perf.grabs += 1;
         self.drain_events();
         self.handle_new_windows();
         self.handle_root_flags();

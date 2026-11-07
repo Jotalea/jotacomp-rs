@@ -233,7 +233,7 @@ impl Renderer {
             gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
             gl.bind_framebuffer(self.fb_target, None);
             gl.delete_framebuffer(fbo);
-            check_err(gl, "make_mask");
+            self.check("make_mask");
             Ok(Image {
                 texture,
                 width: w,
@@ -409,7 +409,7 @@ impl Renderer {
             gl.bind_texture(glow::TEXTURE_2D, None);
             geom[0].unbind(gl, true);
             gl.use_program(None);
-            check_err(gl, "blur");
+            self.check("blur");
         }
     }
 }

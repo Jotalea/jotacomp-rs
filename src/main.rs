@@ -10,6 +10,7 @@ mod config;
 mod events;
 mod ffi;
 mod paint;
+mod perf;
 mod region;
 mod render;
 mod rules;
@@ -19,12 +20,12 @@ mod spike;
 mod win;
 mod x;
 
-use session::{get_time_ms, DebugOpts, Session};
+use session::{get_time_ms, get_time_us, DebugOpts, Session};
 use x11rb::connection::Connection;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: jotacomp [--trace-frames] [--no-effects] [--fake-vsync-us N] [--spike]\n\
+        "usage: jotacomp [--trace-frames] [--no-effects] [--perf] [--fake-vsync-us N] [--spike]\n\
          The configuration is compiled in (see src/config.rs); the flags are debug aids only."
     );
     std::process::exit(2);
@@ -42,6 +43,7 @@ fn main() {
             "--test-device-reset" => opts.test_device_reset = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--trace-frames" => opts.trace_frames = true,
             "--no-effects" => opts.no_effects = true,
+            "--perf" => opts.perf = true,
             "--spike" => spike = true,
             _ => usage(),
         }
@@ -104,10 +106,23 @@ fn run(s: &mut Session) -> Result<(), String> {
             next_dpms = now + 500;
             s.check_dpms();
         }
+        // Any state change that needs the server grab also needs a frame afterwards.
+        if s.pending_updates {
+            s.queue_redraw();
+        }
+        // One frame in flight at most (the C's `glFinish`): while the previous frame's GPU
+        // work is still running, wait for it briefly and keep handling events instead of
+        // blocking the whole loop on it.
+        let mut gpu_busy = false;
         if s.redraw_needed {
-            s.draw_callback()?;
-            if s.quit {
-                break;
+            let t0 = get_time_us();
+            gpu_busy = s.renderer.as_mut().map(|r| r.wait_previous_frame(1_000_000)).unwrap_or(false);
+            s.perf.wait_us += get_time_us() - t0;
+            if !gpu_busy {
+                s.draw_callback()?;
+                if s.quit {
+                    break;
+                }
             }
         }
         s.x.flush();
@@ -120,7 +135,7 @@ fn run(s: &mut Session) -> Result<(), String> {
             Err(e) => return Err(format!("X connection error: {e}")),
         }
         let now = get_time_ms();
-        let mut timeout: i64 = if s.redraw_needed || s.animation_timer_active { 0 } else { next_dpms - now };
+        let mut timeout: i64 = if s.redraw_needed || s.animation_timer_active || gpu_busy { 0 } else { next_dpms - now };
         if let Some(t) = s.fade_timer {
             timeout = timeout.min(t - now);
         }

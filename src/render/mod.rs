@@ -205,6 +205,21 @@ pub struct Renderer {
     pub(super) coord_buf: Vec<i32>,
     pub(super) index_buf: Vec<u32>,
     byte_buf: Vec<u8>,
+    /// `GL_ARB_sync` (core in 3.2): `present` leaves a fence behind instead of `glFinish`ing,
+    /// and `wait_previous_frame` waits on it with a bounded timeout so the event loop keeps
+    /// running while the GPU is busy with other clients' work.
+    has_sync: bool,
+    fence: Option<glow::Fence>,
+    /// `GL_ARB_timer_query`: one `GL_TIME_ELAPSED` query per frame, read back a frame later.
+    timer_queries: Option<[glow::Query; 2]>,
+    timer_slot: usize,
+    timer_pending: [bool; 2],
+    /// a query was begun for the frame being drawn
+    timer_active: bool,
+    /// GPU time of the most recently completed frame, in nanoseconds.
+    pub gpu_ns: Option<u64>,
+    /// `glGetError` after every draw forces a sync with threaded drivers; only on request.
+    pub(super) debug_gl: bool,
 }
 
 fn has_ext(exts: &str, name: &str) -> bool {
@@ -584,6 +599,25 @@ impl Renderer {
             // initialize_blur (picom.c:428-434): the context is created with DUAL_KAWASE always
             let blur_ctx = if crate::config::BLUR_METHOD_ACTIVE { Some(blur::BlurContext::new(&gl, profile, &projection)?) } else { None };
 
+            let v = gl.version();
+            let gl_exts = gl.supported_extensions();
+            let has_sync = (v.major, v.minor) >= (3, 2) || gl_exts.contains("GL_ARB_sync");
+            let has_timer = (v.major, v.minor) >= (3, 3) || gl_exts.contains("GL_ARB_timer_query");
+            let timer_queries = if has_timer {
+                match (gl.create_query(), gl.create_query()) {
+                    (Ok(a), Ok(b)) => Some([a, b]),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let debug_gl = std::env::var_os("JOTACOMP_GL_DEBUG").is_some_and(|v| !v.is_empty() && v != "0");
+            log::info!(
+                "frame sync: {}; GPU timer queries: {}",
+                if has_sync { "fence (GL_ARB_sync)" } else { "glFinish" },
+                timer_queries.is_some()
+            );
+
             Ok(Renderer {
                 profile,
                 fb_target,
@@ -615,6 +649,14 @@ impl Renderer {
                 coord_buf: Vec::new(),
                 index_buf: Vec::new(),
                 byte_buf: Vec::new(),
+                has_sync,
+                fence: None,
+                timer_queries,
+                timer_slot: 0,
+                timer_pending: [false; 2],
+                timer_active: false,
+                gpu_ns: None,
+                debug_gl,
             })
         }
     }
@@ -777,7 +819,7 @@ impl Renderer {
             self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
             (self.bind_tex_image)(self.dpy, glxpixmap, ffi::GLX_FRONT_LEFT_EXT, std::ptr::null());
             self.gl.bind_texture(glow::TEXTURE_2D, None);
-            check_err(&self.gl, "bind_pixmap");
+            self.check("bind_pixmap");
             Ok(Image {
                 texture,
                 width,
@@ -848,14 +890,65 @@ impl Renderer {
             self.byte_buf.extend_from_slice(&v.to_ne_bytes());
         }
         // SAFETY: context current.
-        unsafe { self.gl.buffer_data_u8_slice(target, &self.byte_buf, glow::STATIC_DRAW) };
+        unsafe { self.gl.buffer_data_u8_slice(target, &self.byte_buf, glow::STREAM_DRAW) };
     }
     fn upload_u32(&mut self, target: u32, data: &[u32]) {
         self.byte_buf.clear();
         for v in data {
             self.byte_buf.extend_from_slice(&v.to_ne_bytes());
         }
-        unsafe { self.gl.buffer_data_u8_slice(target, &self.byte_buf, glow::STATIC_DRAW) };
+        unsafe { self.gl.buffer_data_u8_slice(target, &self.byte_buf, glow::STREAM_DRAW) };
+    }
+
+    /// Start the GPU timer for this frame (no-op without `GL_ARB_timer_query`). Reads back
+    /// the result of the frame before last first, so the query never stalls.
+    pub fn begin_frame(&mut self) {
+        let Some(q) = self.timer_queries else { return };
+        let slot = self.timer_slot;
+        // SAFETY: context current; the queries belong to it.
+        unsafe {
+            if self.timer_pending[slot] {
+                if self.gl.get_query_parameter_u32(q[slot], glow::QUERY_RESULT_AVAILABLE) != 0 {
+                    self.gpu_ns = Some(self.gl.get_query_parameter_u32(q[slot], glow::QUERY_RESULT) as u64);
+                    self.timer_pending[slot] = false;
+                } else {
+                    // still in flight two frames later: skip timing this frame rather than wait
+                    self.timer_active = false;
+                    return;
+                }
+            }
+            self.gl.begin_query(glow::TIME_ELAPSED, q[slot]);
+            self.timer_pending[slot] = true;
+            self.timer_active = true;
+        }
+    }
+
+    fn end_frame_timer(&mut self) {
+        if !self.timer_active {
+            return;
+        }
+        self.timer_active = false;
+        // SAFETY: context current; a query is active on this target.
+        unsafe { self.gl.end_query(glow::TIME_ELAPSED) };
+        self.timer_slot ^= 1;
+    }
+
+    /// Wait at most `timeout_ns` for the previous frame's GPU work to finish. Returns `true`
+    /// while it is still running. Without fences this is always `false` (`present` already
+    /// `glFinish`ed).
+    pub fn wait_previous_frame(&mut self, timeout_ns: u64) -> bool {
+        let Some(f) = self.fence else { return false };
+        // SAFETY: the fence belongs to this context.
+        // Anything but TIMEOUT_EXPIRED (including WAIT_FAILED) ends the wait.
+        let done = unsafe {
+            self.gl.client_wait_sync(f, glow::SYNC_FLUSH_COMMANDS_BIT, timeout_ns.min(i32::MAX as u64) as i32)
+                != glow::TIMEOUT_EXPIRED
+        };
+        if done {
+            unsafe { self.gl.delete_sync(f) };
+            self.fence = None;
+        }
+        !done
     }
 
     /// `gl_compose` (`gl_common.c:548-589`): draw `img` with its top-left at `image_dst`,
@@ -966,7 +1059,7 @@ impl Renderer {
             gl.bind_framebuffer(self.fb_target, None);
             gl.draw_buffer(glow::BACK);
             gl.use_program(None);
-            check_err(&self.gl, "compose");
+            self.check("compose");
         }
     }
 
@@ -1010,13 +1103,17 @@ impl Renderer {
             gl.bind_framebuffer(self.fb_target, None);
             self.geom.unbind(gl, false);
             gl.use_program(None);
-            check_err(&self.gl, "fill");
+            self.check("fill");
         }
         self.coord_buf = coord;
         self.index_buf = indices;
     }
 
-    /// `glx_present` = `gl_present` + `glXSwapBuffers` + `glFinish` (non-NVIDIA).
+    /// `glx_present` = `gl_present` + `glXSwapBuffers`, then a fence instead of the C's
+    /// `glFinish` (non-NVIDIA). The C blocks here until the GPU has drained, which on a shared
+    /// GPU means waiting behind every other client's work with the event loop stalled; the
+    /// fence keeps the same "never more than one frame queued" rule (`wait_previous_frame`)
+    /// without the stall.
     pub fn present(&mut self, region: &Region) {
         let rects = region.rects();
         if !rects.is_empty() {
@@ -1060,10 +1157,25 @@ impl Renderer {
             self.coord_buf = coord;
             self.index_buf = indices;
         }
+        self.end_frame_timer();
         // SAFETY: valid dpy/drawable, context current.
         unsafe {
             ffi::glXSwapBuffers(self.dpy, self.target as ffi::GLXDrawable);
-            if !self.is_nvidia {
+            if self.is_nvidia {
+                return;
+            }
+            if self.has_sync {
+                if let Some(old) = self.fence.take() {
+                    self.gl.delete_sync(old);
+                }
+                match self.gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) {
+                    Ok(f) => {
+                        self.fence = Some(f);
+                        self.gl.flush();
+                    }
+                    Err(_) => self.gl.finish(),
+                }
+            } else {
                 self.gl.finish();
             }
         }
@@ -1072,6 +1184,14 @@ impl Renderer {
     pub fn destroy(mut self) {
         // SAFETY: nothing else references the context.
         unsafe {
+            if let Some(f) = self.fence.take() {
+                self.gl.delete_sync(f);
+            }
+            if let Some(q) = self.timer_queries.take() {
+                for q in q {
+                    self.gl.delete_query(q);
+                }
+            }
             if let Some(b) = self.blur_ctx.take() {
                 b.destroy(&self.gl);
             }
@@ -1219,6 +1339,17 @@ pub(super) unsafe fn create_program(
         gl.delete_shader(sh);
     }
     Ok(prog)
+}
+
+impl Renderer {
+    /// Per-frame `glGetError` sweep, only with `JOTACOMP_GL_DEBUG=1`: on threaded drivers
+    /// (`mesa_glthread`, NVIDIA) every `glGetError` is a full pipeline sync.
+    pub(super) fn check(&self, what: &str) {
+        if self.debug_gl {
+            // SAFETY: context current.
+            unsafe { check_err(&self.gl, what) }
+        }
+    }
 }
 
 pub(super) unsafe fn check_err(gl: &glow::Context, what: &str) {
