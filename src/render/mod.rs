@@ -869,6 +869,14 @@ impl Renderer {
         }
     }
 
+    /// How far (in pixels, per side) the blur reads beyond the region it writes.
+    pub fn blur_expand(&self) -> (i32, i32) {
+        match &self.blur_ctx {
+            Some(b) => (b.resize_width, b.resize_height),
+            None => (0, 0),
+        }
+    }
+
     /// `glx_buffer_age`: -1 when unusable.
     pub fn buffer_age(&self) -> i32 {
         if !self.has_buffer_age {

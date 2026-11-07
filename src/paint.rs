@@ -396,16 +396,42 @@ impl Session {
             return;
         }
         self.renderer.as_mut().unwrap().begin_frame();
-        // blur expands the damage/paint regions (backend.c:176-204)
-        let reg_paint;
-        if config::BLUR_METHOD_ACTIVE && !self.opts.no_effects {
-            let (bw, bh) = crate::config::BLUR_EXPAND;
-            let resize_factor = t.map(|k| self.mwr(k).stacking_rank).unwrap_or(1).max(1);
-            reg_damage = reg_damage.resized(bw * resize_factor, bh * resize_factor).intersect(&self.screen_reg);
-            reg_paint = reg_damage.resized(bw * resize_factor, bh * resize_factor).intersect(&self.screen_reg);
-        } else {
-            reg_paint = reg_damage.clone();
+        // paint list, bottom → top
+        let mut order = Vec::new();
+        let mut cur = t;
+        while let Some(k) = cur {
+            order.push(k);
+            cur = self.mwr(k).prev_trans;
         }
+        // Blur expands the damage/paint regions. The C (`backend.c:176-204`) grows the whole
+        // damage by `expand × (number of painted windows)` twice, which turns any damage at
+        // all into a full-screen repaint with full-screen blur passes. Deviation: grow it per
+        // blurred window instead, bottom → top. Where damage reaches a blurred window, that
+        // window's blur output changes within `expand` of it (`out`, added to the presented
+        // damage), and computing that output reads `expand` further (`inputs`, added to the
+        // paint region). Everything in the paint region is rebuilt from the wallpaper up, as
+        // in the C, so the result is the same; only the area is smaller.
+        let mut inputs = Region::new();
+        if config::BLUR_METHOD_ACTIVE && !self.opts.no_effects {
+            let (bw, bh) = self.renderer.as_ref().unwrap().blur_expand();
+            for &k in &order {
+                let m = self.mwr(k);
+                if !m.blur_background || m.mode != WinMode::Trans {
+                    continue;
+                }
+                let bound = m.bounding_shape_global();
+                let d = reg_damage.intersect(&bound);
+                if d.is_empty() {
+                    continue;
+                }
+                let out = d.resized(bw, bh).intersect(&bound);
+                inputs.union_with(&out.resized(bw, bh).intersect(&self.screen_reg));
+                reg_damage.union_with(&out);
+            }
+        }
+        let reg_paint = reg_damage.union(&inputs);
+        // Pixels under an opaque window are only worth painting where a blur above reads
+        // them. The C computes `reg_visible` and then ignores it for the GL backend.
         let mut reg_visible = self.screen_reg.clone();
         if let Some(t) = t {
             if let Some(ri) = &self.mwr(t).reg_ignore {
@@ -413,11 +439,14 @@ impl Session {
             }
         }
         // background
-        if let Some(root) = &mut self.root_image {
-            let r = self.renderer.as_mut().unwrap();
-            r.compose(root, (0, 0), None, (self.root_width, self.root_height), &reg_paint, true);
-        } else {
-            self.renderer.as_mut().unwrap().fill([0.0, 0.0, 0.0, 1.0], &reg_paint);
+        {
+            let reg = reg_paint.intersect(&reg_visible.union(&inputs));
+            if let Some(root) = &mut self.root_image {
+                let r = self.renderer.as_mut().unwrap();
+                r.compose(root, (0, 0), None, (self.root_width, self.root_height), &reg, true);
+            } else {
+                self.renderer.as_mut().unwrap().fill([0.0, 0.0, 0.0, 1.0], &reg);
+            }
         }
         if log::log_enabled!(log::Level::Debug) {
             let mut order = Vec::new();
@@ -430,18 +459,18 @@ impl Session {
             log::debug!("paint order bottom->top {order:?}; stack top->bottom {stack:?}; damage {:?}", reg_damage.extents());
         }
         // windows, bottom → top
-        let mut cur = t;
-        while let Some(k) = cur {
-            let screen_reg = self.screen_reg.clone();
-            let reg_visible_w = match &self.mwr(k).reg_ignore {
-                Some(ri) => screen_reg.subtract(ri),
-                None => screen_reg,
-            };
-            let _ = &reg_visible_w;
-            self.paint_window(k, &reg_paint);
-            cur = self.mwr(k).prev_trans;
+        for &k in &order {
+            let m = self.mwr(k);
+            let mut reg = m.bounding_shape_global().intersect(&reg_paint);
+            if let Some(ri) = &m.reg_ignore {
+                if !ri.is_empty() {
+                    reg = reg.intersect(&self.screen_reg.subtract(ri).union(&inputs));
+                }
+            }
+            if !reg.is_empty() {
+                self.paint_window(k, &reg);
+            }
         }
-        let _ = reg_visible;
         // advance the damage ring
         let n = self.damage_ring.len();
         self.damage_head = (self.damage_head + n - 1) % n;
@@ -463,16 +492,16 @@ impl Session {
         }
     }
 
-    /// One window of `paint_all_new` (`backend.c:245-456`).
-    fn paint_window(&mut self, k: WinKey, reg_paint: &Region) {
-        let (reg_bound, opacity, corner_radius, border_width, is_animating, has_old) = {
+    /// One window of `paint_all_new` (`backend.c:245-456`). `reg_paint_in_bound` is already
+    /// clipped to the window's bounding shape.
+    fn paint_window(&mut self, k: WinKey, reg_paint_in_bound: &Region) {
+        let (opacity, corner_radius, border_width, is_animating, has_old) = {
             let m = self.mwr(k);
             let mut bw = m.g.border_width as i32;
             if bw == 0 {
                 bw = m.frame_extents.left.min(m.frame_extents.right).min(m.frame_extents.bottom);
             }
             (
-                m.bounding_shape_global(),
                 m.opacity,
                 m.corner_radius as f64,
                 bw,
@@ -480,9 +509,8 @@ impl Session {
                 m.old_win_image.is_some() || m.old_image_is_live,
             )
         };
-        let reg_paint_in_bound = reg_bound.intersect(reg_paint);
         if config::BLUR_METHOD_ACTIVE && !self.opts.no_effects {
-            self.blur_window(k, &reg_paint_in_bound);
+            self.blur_window(k, reg_paint_in_bound);
         }
         if opacity * 255.0 < 1.0 {
             return;
@@ -594,7 +622,8 @@ impl Session {
             }
         }
         let blur_opacity = blur_opacity.clamp(0.0, 1.0);
-        if m.mode == WinMode::Trans {
+        // The up pass multiplies by the opacity, so at 0 it blends nothing: skip the passes.
+        if m.mode == WinMode::Trans && blur_opacity > 0.0 {
             let (gx, gy) = (m.g.x as i32, m.g.y as i32);
             let wm = self.wins[k].m.as_ref().unwrap();
             let mask = wm.mask_image.as_ref();
