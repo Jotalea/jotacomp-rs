@@ -31,6 +31,32 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
+/// Ask for a scheduling priority above the clients we composite for. Under a CPU-heavy
+/// game, an encoder and a browser, a normal-priority compositor misses frames even when its
+/// own work is small. SCHED_RR needs CAP_SYS_NICE or an RLIMIT_RTPRIO (`limits.conf`); a
+/// negative nice value needs CAP_SYS_NICE or RLIMIT_NICE. Both are tried; failure is only
+/// logged. picom does the same.
+fn raise_priority() {
+    // SAFETY: plain libc calls on the calling process with valid arguments.
+    unsafe {
+        let param = libc::sched_param { sched_priority: 1 };
+        if libc::sched_setscheduler(0, libc::SCHED_RR | libc::SCHED_RESET_ON_FORK, &param) == 0 {
+            log::info!("scheduling: SCHED_RR priority 1");
+            return;
+        }
+        let rt_err = std::io::Error::last_os_error();
+        if libc::setpriority(libc::PRIO_PROCESS, 0, -10) == 0 {
+            log::info!("scheduling: nice -10 (SCHED_RR refused: {rt_err})");
+            return;
+        }
+        log::info!(
+            "scheduling: normal (SCHED_RR refused: {rt_err}; nice refused: {}). \
+             Grant RLIMIT_RTPRIO/RLIMIT_NICE in limits.conf or CAP_SYS_NICE to change that.",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let mut opts = DebugOpts::default();
@@ -55,6 +81,7 @@ fn main() {
         }
         return;
     }
+    raise_priority();
     let mut s = match Session::new(opts) {
         Ok(s) => s,
         Err(e) => {

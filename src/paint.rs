@@ -326,6 +326,7 @@ impl Session {
     pub fn draw_callback(&mut self) -> Result<(), String> {
         self.perf.start();
         self.handle_pending_updates()?;
+        self.process_damage();
         self.perf.after_updates();
         if self.first_frame {
             let keys: Vec<WinKey> = self.stack.iter().copied().filter(|k| self.wins[*k].managed()).collect();

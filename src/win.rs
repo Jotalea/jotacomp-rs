@@ -131,6 +131,14 @@ pub struct ManagedWin {
     pub fullscreen: bool,
     /// cached `_NET_WM_BYPASS_COMPOSITOR == 1`
     pub bypass_compositor: bool,
+    /// `_GTK_FRAME_EXTENTS` exists on the client with type CARDINAL (`None`: no client);
+    /// the `_GTK_FRAME_EXTENTS@:c` rule leaf. Cached with the two above (deviation: the C
+    /// fetches all three on every `win_on_factor_change`, i.e. on every move/resize).
+    pub gtk_frame_extents_cardinal: Option<bool>,
+    /// the three cached properties need re-reading (`refresh_state_props`)
+    pub state_props_stale: bool,
+    /// in `Session::damaged_wins`, waiting for `process_damage`
+    pub damage_pending: bool,
 
     pub opacity: f64,
     pub opacity_target: f64,
@@ -226,6 +234,9 @@ impl ManagedWin {
             stale_props: HashSet::new(),
             fullscreen: false,
             bypass_compositor: false,
+            gtk_frame_extents_cardinal: None,
+            state_props_stale: true,
+            damage_pending: false,
             opacity: 0.0,
             opacity_target: 0.0,
             opacity_target_old: 0.0,

@@ -79,6 +79,8 @@ pub struct Session {
     pub stack: Vec<WinKey>,
     /// `ps->windows`: id → key (entries removed at destroy_win_start)
     pub by_id: HashMap<Window, WinKey>,
+    /// client window → frame key, for `find_toplevel`
+    pub by_client: HashMap<Window, WinKey>,
 
     pub overlay: Window,
     pub reg_win: Window,
@@ -103,6 +105,8 @@ pub struct Session {
     /// `ps->damage` as an index into `damage_ring`
     pub damage_head: usize,
     pub damaged_region: xfixes::Region,
+    /// windows with a DamageNotify since the last `process_damage`
+    pub damaged_wins: Vec<WinKey>,
     pub expose_rects: Vec<Rect>,
 
     pub fade_time: i64,
@@ -221,6 +225,7 @@ impl Session {
             wins: SlotMap::with_key(),
             stack: Vec::new(),
             by_id: HashMap::new(),
+            by_client: HashMap::new(),
             overlay,
             reg_win,
             root_width,
@@ -240,6 +245,7 @@ impl Session {
             damage_ring: Vec::new(),
             damage_head: 0,
             damaged_region,
+            damaged_wins: Vec::new(),
             expose_rects: Vec::new(),
             fade_time: 0,
             animation_time: 0,
@@ -271,7 +277,9 @@ impl Session {
         Ok(())
     }
     fn ungrab_server(&mut self) {
-        let _ = self.x.conn.ungrab_server().map_err(|e| e.to_string()).and_then(|c| c.check().map_err(|e| e.to_string()));
+        // no `.check()`: that is a round trip per frame, and the flush at the end of the
+        // loop iteration sends it
+        let _ = self.x.conn.ungrab_server();
         self.server_grabbed = false;
     }
 
@@ -346,19 +354,17 @@ impl Session {
     pub fn find_managed_win(&self, id: Window) -> Option<WinKey> {
         self.find_win(id).filter(|k| self.wins[*k].managed())
     }
-    /// `find_toplevel` (`win.c:2768`): the frame whose recorded client is `id`
+    /// `find_toplevel` (`win.c:2768`): the frame whose recorded client is `id`. The C scans
+    /// every window; this runs on every PropertyNotify, so it is a map here.
     pub fn find_toplevel(&self, id: Window) -> Option<WinKey> {
         if id == 0 {
             return None;
         }
-        for k in self.by_id.values() {
-            if let Some(m) = &self.wins[*k].m {
-                if m.client_win == id {
-                    return Some(*k);
-                }
-            }
+        let k = *self.by_client.get(&id)?;
+        match self.wins.get(k) {
+            Some(w) if w.m.as_ref().is_some_and(|m| m.client_win == id) => Some(k),
+            _ => None,
         }
-        None
     }
     /// `find_managed_window_or_parent` (`win.c:2795`): walk up the tree
     pub fn find_managed_window_or_parent(&self, mut wid: Window) -> Option<WinKey> {
@@ -626,7 +632,10 @@ impl Session {
 
     /// `win_mark_client` (`win.c:1437-1482`)
     pub fn win_mark_client(&mut self, k: WinKey, client: Window) {
-        self.mw(k).client_win = client;
+        let m = self.mw(k);
+        m.client_win = client;
+        m.state_props_stale = true;
+        self.by_client.insert(client, k);
         if self.mwr(k).a.map_state != MapState::VIEWABLE {
             return;
         }
@@ -660,6 +669,9 @@ impl Session {
     pub fn win_unmark_client(&mut self, k: WinKey) {
         let client = self.mwr(k).client_win;
         self.mw(k).client_win = 0;
+        if self.by_client.get(&client) == Some(&k) {
+            self.by_client.remove(&client);
+        }
         let mask = self.determine_evmask(client, EvMode::Unknown);
         let _ = self.x.conn.change_window_attributes(client, &xproto::ChangeWindowAttributesAux::new().event_mask(mask));
     }
@@ -667,19 +679,36 @@ impl Session {
     /// Cached `_NET_WM_STATE_FULLSCREEN` / `_NET_WM_BYPASS_COMPOSITOR` (NOTES.md deviation 9;
     /// `win_is_fullscreen_xcb` `win.c:2829-2850`, `win_is_bypassing_compositor` `win.c:2951`).
     pub fn refresh_state_props(&mut self, k: WinKey) {
+        if !self.mwr(k).state_props_stale {
+            return;
+        }
         let client = self.mwr(k).client_win;
         let at = &self.x.atoms;
         let mut fullscreen = false;
         let mut bypass = false;
+        let mut gtk = None;
         if client != 0 {
-            let st = props::get_prop_u32s(&self.x, client, at._NET_WM_STATE, AtomEnum::ATOM.into(), 12);
-            fullscreen = st.iter().any(|a| *a == at._NET_WM_STATE_FULLSCREEN);
-            let bc = props::get_prop_u32s(&self.x, client, at._NET_WM_BYPASS_COMPOSITOR, AtomEnum::CARDINAL.into(), 1);
-            bypass = bc.first() == Some(&1);
+            // three requests in flight at once, one round trip
+            let c_st = self.x.conn.get_property(false, client, at._NET_WM_STATE, AtomEnum::ATOM, 0, 12).ok();
+            let c_bc = self.x.conn.get_property(false, client, at._NET_WM_BYPASS_COMPOSITOR, AtomEnum::CARDINAL, 0, 1).ok();
+            let c_gtk = self.x.conn.get_property(false, client, at._GTK_FRAME_EXTENTS, AtomEnum::CARDINAL, 0, 0).ok();
+            if let Some(r) = c_st.and_then(|c| c.reply().ok()) {
+                if r.type_ == Atom::from(AtomEnum::ATOM) && r.format == 32 {
+                    fullscreen = r.value32().map(|mut it| it.any(|a| a == at._NET_WM_STATE_FULLSCREEN)).unwrap_or(false);
+                }
+            }
+            if let Some(r) = c_bc.and_then(|c| c.reply().ok()) {
+                if r.type_ == Atom::from(AtomEnum::CARDINAL) && r.format == 32 {
+                    bypass = r.value32().and_then(|mut it| it.next()) == Some(1);
+                }
+            }
+            gtk = c_gtk.and_then(|c| c.reply().ok()).map(|r| r.type_ == Atom::from(AtomEnum::CARDINAL));
         }
         let m = self.mw(k);
         m.fullscreen = fullscreen;
         m.bypass_compositor = bypass;
+        m.gtk_frame_extents_cardinal = gtk;
+        m.state_props_stale = false;
     }
 
     // ------------------------------------------------------------------ properties
@@ -1003,9 +1032,14 @@ impl Session {
         let m = self.mwr(k);
         let client = m.client_win;
         let x = &self.x;
+        let gtk = m.gtk_frame_extents_cardinal;
+        let gtk_atom = self.x.atoms._GTK_FRAME_EXTENTS;
         let prop = move |atom: Atom| -> Option<bool> {
             if client == 0 {
                 return None;
+            }
+            if atom == gtk_atom {
+                return gtk;
             }
             let r = x.conn.get_property(false, client, atom, AtomEnum::CARDINAL, 0, 0).ok()?.reply().ok()?;
             Some(r.type_ == Atom::from(AtomEnum::CARDINAL))
@@ -1029,9 +1063,14 @@ impl Session {
         let m = self.mwr(k);
         let client = m.client_win;
         let x = &self.x;
+        let gtk = m.gtk_frame_extents_cardinal;
+        let gtk_atom = self.x.atoms._GTK_FRAME_EXTENTS;
         let prop = move |atom: Atom| -> Option<bool> {
             if client == 0 {
                 return None;
+            }
+            if atom == gtk_atom {
+                return gtk;
             }
             let r = x.conn.get_property(false, client, atom, AtomEnum::CARDINAL, 0, 0).ok()?.reply().ok()?;
             Some(r.type_ == Atom::from(AtomEnum::CARDINAL))
@@ -1195,7 +1234,9 @@ impl Session {
         m.heightb = m.g.height as i32 + m.g.border_width as i32 * 2;
         m.set_flags(WIN_FLAGS_IMAGES_STALE);
         self.win_release_mask(k);
-        self.pending_updates = true;
+        // The C sets `pending_updates` here; its callers either run inside
+        // `handle_pending_updates` already or (`animation_step`) refresh the images directly,
+        // and the flag cost a server grab on every animation frame.
     }
 
     /// `win_update_bounding_shape` (`win.c:2049-2118`)
@@ -1223,7 +1264,6 @@ impl Session {
         let m = self.mw(k);
         m.set_flags(WIN_FLAGS_IMAGES_STALE);
         self.win_release_mask(k);
-        self.pending_updates = true;
         self.win_on_factor_change(k);
     }
 
@@ -1458,6 +1498,10 @@ impl Session {
             }
             if self.active_win == Some(k) {
                 self.active_win = None;
+            }
+            let client = self.mwr(k).client_win;
+            if client != 0 && self.by_client.get(&client) == Some(&k) {
+                self.by_client.remove(&client);
             }
             // free_win_res: destroy the damage object, drop images
             let dmg = self.mwr(k).damage;
@@ -1809,6 +1853,7 @@ impl Session {
         self.grab_server()?;
         self.perf.grabs += 1;
         self.drain_events();
+        self.process_damage();
         self.handle_new_windows();
         self.handle_root_flags();
         // refresh_windows

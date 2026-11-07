@@ -79,8 +79,13 @@ impl Session {
                 self.quit = true;
             }
             Event::DamageNotify(e) => {
+                // collected; `process_damage` fetches all of them in one round trip
                 if let Some(k) = self.find_managed_win(e.drawable) {
-                    self.repair_win(k);
+                    let m = self.mw(k);
+                    if !m.damage_pending {
+                        m.damage_pending = true;
+                        self.damaged_wins.push(k);
+                    }
                 }
             }
             Event::ShapeNotify(e) => self.ev_shape_notify(e.affected_window),
@@ -208,13 +213,16 @@ impl Session {
             }
             return;
         }
-        self.pending_updates = true;
+        // The C sets `pending_updates` for every PropertyNotify, so a browser updating
+        // `_NET_WM_USER_TIME` on each click, or a title on each keystroke, grabbed the server
+        // on the next frame. Deviation: only when something below is actually flagged.
         if atom == at.WM_STATE {
             if self.find_toplevel(window).is_none() {
                 let mask = self.determine_evmask(window, EvMode::Unknown);
                 let _ = self.x.conn.change_window_attributes(window, &xproto::ChangeWindowAttributesAux::new().event_mask(mask));
                 if let Some(top) = self.find_managed_window_or_parent(window) {
                     self.mw(top).set_flags(WIN_FLAGS_CLIENT_STALE);
+                    self.pending_updates = true;
                 }
             }
             return;
@@ -222,11 +230,13 @@ impl Session {
         if atom == at._NET_WM_WINDOW_TYPE {
             if let Some(k) = self.find_toplevel(window) {
                 self.mw(k).set_properties_stale(&[atom]);
+                self.pending_updates = true;
             }
         }
         if atom == at._NET_WM_BYPASS_COMPOSITOR {
             // C re-reads it at paint time; we refresh the cache now (NOTES.md deviation 9)
             if let Some(k) = self.find_toplevel(window).or_else(|| self.find_managed_win(window)) {
+                self.mw(k).state_props_stale = true;
                 self.refresh_state_props(k);
             }
             self.queue_redraw();
@@ -234,49 +244,106 @@ impl Session {
         if atom == at._NET_WM_WINDOW_OPACITY {
             if let Some(k) = self.find_managed_win(window).or_else(|| self.find_toplevel(window)) {
                 self.mw(k).set_properties_stale(&[atom]);
+                self.pending_updates = true;
             }
         }
         if atom == at._NET_FRAME_EXTENTS || atom == at.WM_NAME || atom == at._NET_WM_NAME || atom == at.WM_CLASS || atom == at.WM_WINDOW_ROLE {
             if let Some(k) = self.find_toplevel(window) {
                 self.mw(k).set_properties_stale(&[atom]);
+                self.pending_updates = true;
             }
         }
         if atom == at._COMPTON_SHADOW {
             if let Some(k) = self.find_managed_win(window) {
                 self.mw(k).set_properties_stale(&[atom]);
+                self.pending_updates = true;
             }
         }
         if (crate::config::DETECT_TRANSIENT && atom == at.WM_TRANSIENT_FOR) || (crate::config::DETECT_CLIENT_LEADER && atom == at.WM_CLIENT_LEADER) {
             if let Some(k) = self.find_toplevel(window) {
                 self.mw(k).set_properties_stale(&[atom]);
+                self.pending_updates = true;
             }
         }
         if self.tracked_atoms.contains(&atom) {
             if let Some(k) = self.find_managed_win(window).or_else(|| self.find_toplevel(window)) {
-                self.mw(k).set_flags(WIN_FLAGS_FACTOR_CHANGED);
+                let m = self.mw(k);
+                m.set_flags(WIN_FLAGS_FACTOR_CHANGED);
+                // `_NET_WM_STATE` / `_GTK_FRAME_EXTENTS` are read from a per-window cache
+                m.state_props_stale = true;
+                self.pending_updates = true;
             }
         }
     }
 
-    /// `repair_win` (`event.c:580-617`)
-    fn repair_win(&mut self, k: WinKey) {
-        let dmg = self.mwr(k).damage;
-        let parts;
-        if !self.mwr(k).ever_damaged {
-            parts = self.mwr(k).extents();
-            let _ = self.x.conn.damage_subtract(dmg, x11rb::NONE, x11rb::NONE);
-        } else {
-            let _ = self.x.conn.damage_subtract(dmg, x11rb::NONE, self.damaged_region);
-            let mut p = Region::new();
-            if let Some(r) = self.x.conn.xfixes_fetch_region(self.damaged_region).ok().and_then(|c| c.reply().ok()) {
-                for xr in r.rectangles {
-                    p.union_rect(Rect::new(xr.x as i32, xr.y as i32, xr.width as i32, xr.height as i32));
+    /// `repair_win` (`event.c:580-617`) for every window that reported damage since the
+    /// last frame. The C answers each DamageNotify with a blocking XFixesFetchRegion round
+    /// trip; here the subtract+fetch requests for all windows go out together and the
+    /// replies are read afterwards (they share one XFixes region: the server runs them in
+    /// order). Windows that are not painted (off-screen, on another tag) only get their
+    /// damage cleared, no fetch: they are damaged whole when they become visible again.
+    pub fn process_damage(&mut self) {
+        if self.damaged_wins.is_empty() {
+            return;
+        }
+        let wins = std::mem::take(&mut self.damaged_wins);
+        let mut whole = Vec::new();
+        let mut fetched: Vec<(WinKey, Region)> = Vec::new();
+        {
+            // read phase: the cookies borrow the connection, so no window is touched here
+            let conn = &self.x.conn;
+            let mut fetches = Vec::new();
+            for &k in &wins {
+                if !self.is_managed(k) {
+                    continue;
                 }
+                let m = self.mwr(k);
+                if !m.ever_damaged {
+                    let _ = conn.damage_subtract(m.damage, x11rb::NONE, x11rb::NONE);
+                    whole.push(k);
+                } else if !m.to_paint && self.redirected {
+                    let _ = conn.damage_subtract(m.damage, x11rb::NONE, x11rb::NONE);
+                } else {
+                    let _ = conn.damage_subtract(m.damage, x11rb::NONE, self.damaged_region);
+                    if let Ok(c) = conn.xfixes_fetch_region(self.damaged_region) {
+                        fetches.push((k, c));
+                    }
+                }
+            }
+            self.perf.damage_fetches += fetches.len();
+            for (k, cookie) in fetches {
+                let mut p = Region::new();
+                if let Ok(r) = cookie.reply() {
+                    for xr in r.rectangles {
+                        p.union_rect(Rect::new(xr.x as i32, xr.y as i32, xr.width as i32, xr.height as i32));
+                    }
+                }
+                fetched.push((k, p));
+            }
+        }
+        for &k in &wins {
+            if self.is_managed(k) {
+                let m = self.mw(k);
+                m.damage_pending = false;
+                m.pixmap_damaged = true;
+            }
+        }
+        for k in whole {
+            let parts = self.mwr(k).extents();
+            self.repair_win_add(k, parts);
+        }
+        for (k, mut p) in fetched {
+            if !self.is_managed(k) {
+                continue;
             }
             let m = self.mwr(k);
             p.translate(m.g.x as i32 + m.g.border_width as i32, m.g.y as i32 + m.g.border_width as i32);
-            parts = p;
+            self.repair_win_add(k, p);
         }
+    }
+
+    /// The tail of `repair_win`: mark the window damaged and add `parts` to the damage.
+    fn repair_win_add(&mut self, k: WinKey, parts: Region) {
         let m = self.mw(k);
         m.ever_damaged = true;
         m.pixmap_damaged = true;
