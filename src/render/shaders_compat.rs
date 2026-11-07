@@ -229,3 +229,13 @@ void main() {{
 "
     )
 }
+
+/// `WIN_SHADER_SIMPLE_FRAG` for GLSL 1.20 (`uv` from `VERTEX_SHADER`).
+pub const WIN_SHADER_SIMPLE_FRAG: &str = "#version 120
+uniform sampler2D tex;
+uniform float opacity;
+varying vec2 uv;
+void main() {
+	gl_FragColor = texture2D(tex, uv) * opacity;
+}
+";

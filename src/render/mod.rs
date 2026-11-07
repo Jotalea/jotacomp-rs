@@ -168,6 +168,15 @@ struct WinShader {
     mask_has_border: Option<glow::UniformLocation>,
 }
 
+/// The interior program (`WIN_SHADER_SIMPLE_FRAG`).
+struct SimpleShader {
+    prog: glow::Program,
+    opacity: Option<glow::UniformLocation>,
+    tex: Option<glow::UniformLocation>,
+    // Compat21 only
+    uv_scale: Option<glow::UniformLocation>,
+}
+
 pub struct Renderer {
     pub(super) profile: Profile,
     /// `GL_DRAW_FRAMEBUFFER` on Core33, `GL_FRAMEBUFFER` on Compat21 (the former is GL 3.0).
@@ -195,6 +204,7 @@ pub struct Renderer {
     /// has no texture and samples as (0,0,0,1); this makes the fallback do the same explicitly.
     black_texture: Option<glow::Texture>,
     win_shader: WinShader,
+    simple_shader: SimpleShader,
     fill_prog: glow::Program,
     fill_color_loc: Option<glow::UniformLocation>,
     present_prog: glow::Program,
@@ -520,6 +530,27 @@ impl Renderer {
             }
             gl.use_program(None);
 
+            let prog = match profile {
+                Profile::Core33 => create_program(&gl, &[shaders::VERTEX_SHADER], &[shaders::WIN_SHADER_SIMPLE_FRAG], &[])?,
+                Profile::Compat21 => {
+                    create_program(&gl, &[shaders_compat::VERTEX_SHADER], &[shaders_compat::WIN_SHADER_SIMPLE_FRAG], WIN_ATTRIBS)?
+                }
+            };
+            let simple_shader = SimpleShader {
+                prog,
+                opacity: gl.get_uniform_location(prog, "opacity"),
+                tex: gl.get_uniform_location(prog, "tex"),
+                uv_scale: gl.get_uniform_location(prog, "uv_scale"),
+            };
+            gl.use_program(Some(prog));
+            gl.uniform_matrix_4_f32_slice(gl.get_uniform_location(prog, "projection").as_ref(), false, &projection);
+            if profile == Profile::Compat21 {
+                gl.uniform_1_f32(gl.get_uniform_location(prog, "scale").as_ref(), 1.0);
+                // `mask_size` divides in the vertex shader; keep it finite
+                gl.uniform_2_f32(gl.get_uniform_location(prog, "mask_size").as_ref(), 1.0, 1.0);
+            }
+            gl.use_program(None);
+
             let fill_prog = match profile {
                 Profile::Core33 => create_program(&gl, &[shaders::FILL_VERT], &[shaders::FILL_FRAG], &[])?,
                 Profile::Compat21 => create_program(
@@ -639,6 +670,7 @@ impl Renderer {
                 default_mask_texture,
                 black_texture,
                 win_shader,
+                simple_shader,
                 fill_prog,
                 fill_color_loc,
                 present_prog,
@@ -976,12 +1008,43 @@ impl Renderer {
         reg_tgt: &Region,
         lerp: bool,
     ) {
-        let rects = reg_tgt.rects();
-        if rects.is_empty() {
+        if reg_tgt.is_empty() {
             return;
         }
-        let nrects = rects.len();
         let mask_offset = (mask_dst.0 - image_dst.0, mask_dst.1 - image_dst.1);
+        // Deviation (performance): `default_post_processing` is the identity everywhere but
+        // the corner squares and the border band, so the interior is drawn with the trivial
+        // program. Only when the image is not stretched: the C rescales the first rect only
+        // (below), and splitting the rects would change which one that is.
+        let stretched = lerp && mask_offset != (img.width, img.height);
+        if mask.is_none() && !img.color_inverted && img.dim == 0.0 && img.max_brightness >= 1.0 && !stretched {
+            let radius = img.corner_radius.ceil() as i32;
+            let bw = if img.border_width as f64 > img.corner_radius { 0 } else { img.border_width };
+            let (w, h) = (img.width, img.height);
+            let mut interior = Region::rect(bw, bw, w - 2 * bw, h - 2 * bw);
+            if radius > 0 {
+                let c = radius;
+                let corners = Region::from_rects(&[
+                    Rect::new(0, 0, c, c),
+                    Rect::new(w - c, 0, c, c),
+                    Rect::new(0, h - c, c, c),
+                    Rect::new(w - c, h - c, c, c),
+                ]);
+                interior = interior.subtract(&corners);
+            }
+            interior.translate(image_dst.0, image_dst.1);
+            let simple = reg_tgt.intersect(&interior);
+            let full = reg_tgt.subtract(&interior);
+            if !full.is_empty() {
+                self.compose_rects(img, image_dst, mask, mask_offset, full.rects(), false);
+            }
+            if !simple.is_empty() {
+                self.compose_rects(img, image_dst, None, mask_offset, simple.rects(), true);
+            }
+            return;
+        }
+        let rects = reg_tgt.rects();
+        let nrects = rects.len();
         let mut coord = std::mem::take(&mut self.coord_buf);
         let mut indices = std::mem::take(&mut self.index_buf);
         x_rect_to_coords(rects, image_dst, img.height, img.height, self.height, img.y_inverted, &mut coord, &mut indices);
@@ -998,6 +1061,53 @@ impl Renderer {
         self.gl_compose_inner(img, mask, mask_offset, &coord, &indices, nrects);
         self.coord_buf = coord;
         self.index_buf = indices;
+    }
+
+    /// Draw `rects` of `img` unstretched, with the full window program or the interior one.
+    fn compose_rects(&mut self, img: &Image, image_dst: (i32, i32), mask: Option<&Image>, mask_offset: (i32, i32), rects: &[Rect], simple: bool) {
+        let nrects = rects.len();
+        let mut coord = std::mem::take(&mut self.coord_buf);
+        let mut indices = std::mem::take(&mut self.index_buf);
+        x_rect_to_coords(rects, image_dst, img.height, img.height, self.height, img.y_inverted, &mut coord, &mut indices);
+        if simple {
+            self.gl_compose_simple(img, &coord, &indices, nrects);
+        } else {
+            self.gl_compose_inner(img, mask, mask_offset, &coord, &indices, nrects);
+        }
+        self.coord_buf = coord;
+        self.index_buf = indices;
+    }
+
+    /// `_gl_compose` with the interior program: texel × opacity, nothing else.
+    fn gl_compose_simple(&mut self, img: &Image, coord: &[i32], indices: &[u32], nrects: usize) {
+        let s = &self.simple_shader;
+        // SAFETY: context current; all objects belong to this context.
+        unsafe {
+            let gl = &self.gl;
+            gl.use_program(Some(s.prog));
+            gl.uniform_1_f32(s.opacity.as_ref(), img.opacity as f32);
+            gl.uniform_1_i32(s.tex.as_ref(), 0);
+            if self.profile == Profile::Compat21 {
+                gl.uniform_2_f32(s.uv_scale.as_ref(), 1.0 / img.width as f32, 1.0 / img.height as f32);
+            }
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(img.texture));
+            self.geom.bind_for_upload(gl);
+        }
+        self.upload_i32(glow::ARRAY_BUFFER, &coord[..nrects * 16]);
+        self.upload_u32(glow::ELEMENT_ARRAY_BUFFER, &indices[..nrects * 6]);
+        unsafe {
+            let gl = &self.gl;
+            Geometry::set_layout(gl, true);
+            gl.bind_framebuffer(self.fb_target, Some(self.back_fbo));
+            gl.draw_elements(glow::TRIANGLES, (nrects * 6) as i32, glow::UNSIGNED_INT, 0);
+            self.geom.unbind(gl, true);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.bind_framebuffer(self.fb_target, None);
+            gl.draw_buffer(glow::BACK);
+            gl.use_program(None);
+            self.check("compose_simple");
+        }
     }
 
     /// `_gl_compose` (`gl_common.c:351-482`).
@@ -1209,6 +1319,7 @@ impl Renderer {
                 b.destroy(&self.gl);
             }
             self.gl.delete_program(self.win_shader.prog);
+            self.gl.delete_program(self.simple_shader.prog);
             self.gl.delete_program(self.fill_prog);
             self.gl.delete_program(self.present_prog);
             self.gl.delete_framebuffer(self.back_fbo);

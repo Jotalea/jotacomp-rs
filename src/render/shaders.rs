@@ -150,3 +150,15 @@ void main() {
 	texcoord = in_texcoord + texorig;
 }
 ";
+
+/// Not from picom: the window shader for pixels where `default_post_processing` is the
+/// identity (inside the rim: no corner, no border band) with the features this
+/// configuration never enables (dim, invert, max-brightness) left out.
+pub const WIN_SHADER_SIMPLE_FRAG: &str = "#version 330
+uniform sampler2D tex;
+uniform float opacity;
+in vec2 texcoord;
+void main() {
+	gl_FragColor = texelFetch(tex, ivec2(texcoord), 0) * opacity;
+}
+";
