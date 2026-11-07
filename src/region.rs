@@ -73,13 +73,48 @@ impl Region {
     pub fn rect(x: i32, y: i32, w: i32, h: i32) -> Region {
         Region::from_rect(Rect::new(x, y, w, h))
     }
-    /// Build from arbitrary (possibly overlapping) rectangles.
+    /// Build from arbitrary (possibly overlapping) rectangles: one sweep over the y
+    /// boundaries with the rectangles active in each band (the C used pixman for this).
     pub fn from_rects(rects: &[Rect]) -> Region {
-        let mut reg = Region::new();
-        for r in rects {
-            reg.union_rect(*r);
+        let mut rs: Vec<Rect> = rects.iter().copied().filter(|r| !r.empty()).collect();
+        if rs.is_empty() {
+            return Region::new();
         }
-        reg
+        rs.sort_unstable_by_key(|r| (r.y1, r.x1));
+        let mut ys: Vec<i32> = rs.iter().flat_map(|r| [r.y1, r.y2]).collect();
+        ys.sort_unstable();
+        ys.dedup();
+        let mut out = Region::new();
+        let mut prev_band: Vec<Rect> = Vec::new();
+        let mut band: Vec<Rect> = Vec::new();
+        let mut active: Vec<Rect> = Vec::new();
+        let mut xs: Vec<(i32, i32)> = Vec::new();
+        let mut next = 0;
+        for w in ys.windows(2) {
+            let (y1, y2) = (w[0], w[1]);
+            active.retain(|r| r.y2 > y1);
+            while next < rs.len() && rs[next].y1 <= y1 {
+                active.push(rs[next]);
+                next += 1;
+            }
+            // every active rect spans the whole band: all y1/y2 are boundaries
+            xs.clear();
+            xs.extend(active.iter().map(|r| (r.x1, r.x2)));
+            xs.sort_unstable();
+            band.clear();
+            for &(x1, x2) in &xs {
+                if let Some(last) = band.last_mut() {
+                    if x1 <= last.x2 {
+                        last.x2 = last.x2.max(x2);
+                        continue;
+                    }
+                }
+                band.push(Rect { x1, y1, x2, y2 });
+            }
+            out.push_band(&mut prev_band, &mut band, y1, y2);
+        }
+        out.flush_band(&mut prev_band);
+        out
     }
     pub fn rects(&self) -> &[Rect] {
         &self.rects
@@ -120,69 +155,63 @@ impl Region {
         self.rects.iter().any(|r| x >= r.x1 && x < r.x2 && y >= r.y1 && y < r.y2)
     }
 
-    /// Generic band sweep: `f(a_in, b_in) -> in_result` decides per elementary cell.
+    /// Band sweep over two banded regions, `f(a_in, b_in) -> in_result` per elementary
+    /// cell. Both inputs are in y-x banded order, so each band of the output takes its
+    /// x-intervals from at most one band of each input and merges them in one pass:
+    /// O(|a| + |b|) per output band.
     fn combine(a: &Region, b: &Region, f: impl Fn(bool, bool) -> bool) -> Region {
-        // Collect all y boundaries.
-        let mut ys: Vec<i32> = Vec::with_capacity((a.rects.len() + b.rects.len()) * 2);
-        for r in a.rects.iter().chain(b.rects.iter()) {
-            ys.push(r.y1);
-            ys.push(r.y2);
+        let ab = bands(&a.rects);
+        let bb = bands(&b.rects);
+        let mut ys: Vec<i32> = Vec::with_capacity((ab.len() + bb.len()) * 2);
+        for (y1, y2, _) in ab.iter().chain(bb.iter()) {
+            ys.push(*y1);
+            ys.push(*y2);
         }
         ys.sort_unstable();
         ys.dedup();
         let mut out = Region::new();
-        let mut xs: Vec<i32> = Vec::new();
         let mut prev_band: Vec<Rect> = Vec::new();
+        let mut band: Vec<Rect> = Vec::new();
+        let (mut ia, mut ib) = (0, 0);
+        let empty: &[Rect] = &[];
         for w in ys.windows(2) {
             let (y1, y2) = (w[0], w[1]);
-            // x boundaries of all rects spanning this band
-            xs.clear();
-            for r in a.rects.iter().chain(b.rects.iter()) {
-                if r.y1 <= y1 && r.y2 >= y2 {
-                    xs.push(r.x1);
-                    xs.push(r.x2);
-                }
+            while ia < ab.len() && ab[ia].1 <= y1 {
+                ia += 1;
             }
-            if xs.is_empty() {
-                out.flush_band(&mut prev_band);
-                continue;
+            while ib < bb.len() && bb[ib].1 <= y1 {
+                ib += 1;
             }
-            xs.sort_unstable();
-            xs.dedup();
-            let mut band: Vec<Rect> = Vec::new();
-            for xw in xs.windows(2) {
-                let (x1, x2) = (xw[0], xw[1]);
-                let mid_x = x1; // cell is [x1,x2) so any x in it works; use x1
-                let in_a = a.rects.iter().any(|r| r.y1 <= y1 && r.y2 >= y2 && r.x1 <= mid_x && r.x2 > mid_x);
-                let in_b = b.rects.iter().any(|r| r.y1 <= y1 && r.y2 >= y2 && r.x1 <= mid_x && r.x2 > mid_x);
-                if f(in_a, in_b) {
-                    // coalesce horizontally
-                    if let Some(last) = band.last_mut() {
-                        if last.x2 == x1 {
-                            last.x2 = x2;
-                            continue;
-                        }
-                    }
-                    band.push(Rect { x1, y1, x2, y2 });
-                }
-            }
-            // coalesce vertically with previous band if identical x layout and adjacent
-            if !prev_band.is_empty()
-                && !band.is_empty()
-                && prev_band.len() == band.len()
-                && prev_band[0].y2 == y1
-                && prev_band.iter().zip(band.iter()).all(|(p, c)| p.x1 == c.x1 && p.x2 == c.x2)
-            {
-                for p in &mut prev_band {
-                    p.y2 = y2;
-                }
-            } else {
-                out.flush_band(&mut prev_band);
-                prev_band = band;
-            }
+            let ra = if ia < ab.len() && ab[ia].0 <= y1 { &a.rects[ab[ia].2.clone()] } else { empty };
+            let rb = if ib < bb.len() && bb[ib].0 <= y1 { &b.rects[bb[ib].2.clone()] } else { empty };
+            band.clear();
+            merge_band(ra, rb, y1, y2, &f, &mut band);
+            out.push_band(&mut prev_band, &mut band, y1, y2);
         }
         out.flush_band(&mut prev_band);
         out
+    }
+
+    /// Append `band` ([y1, y2)) to the output, merging it into `prev_band` when the x layout
+    /// is identical and the bands touch (pixman's vertical coalescing).
+    fn push_band(&mut self, prev_band: &mut Vec<Rect>, band: &mut Vec<Rect>, y1: i32, y2: i32) {
+        if band.is_empty() {
+            self.flush_band(prev_band);
+            return;
+        }
+        if !prev_band.is_empty()
+            && prev_band.len() == band.len()
+            && prev_band[0].y2 == y1
+            && prev_band.iter().zip(band.iter()).all(|(p, c)| p.x1 == c.x1 && p.x2 == c.x2)
+        {
+            for p in prev_band.iter_mut() {
+                p.y2 = y2;
+            }
+            band.clear();
+        } else {
+            self.flush_band(prev_band);
+            std::mem::swap(prev_band, band);
+        }
     }
 
     fn flush_band(&mut self, band: &mut Vec<Rect>) {
@@ -231,13 +260,84 @@ impl Region {
     pub fn area(&self) -> i64 {
         self.rects.iter().map(|r| r.width() as i64 * r.height() as i64).sum()
     }
-    /// Grow every rectangle by (dx, dy) in all directions (pixman `resize_region`).
+    /// Grow every rectangle by (dx, dy) in all directions (pixman `resize_region`): one
+    /// union per band rather than per rectangle.
     pub fn resized(&self, dx: i32, dy: i32) -> Region {
         let mut out = Region::new();
-        for r in &self.rects {
-            out.union_rect(Rect { x1: r.x1 - dx, y1: r.y1 - dy, x2: r.x2 + dx, y2: r.y2 + dy });
+        for (y1, y2, range) in bands(&self.rects) {
+            let mut band = Region::new();
+            for r in &self.rects[range] {
+                let g = Rect { x1: r.x1 - dx, y1: y1 - dy, x2: r.x2 + dx, y2: y2 + dy };
+                if let Some(last) = band.rects.last_mut() {
+                    if g.x1 <= last.x2 {
+                        last.x2 = last.x2.max(g.x2);
+                        continue;
+                    }
+                }
+                band.rects.push(g);
+            }
+            out.union_with(&band);
         }
         out
+    }
+}
+
+/// Split a banded rect list into its bands: `(y1, y2, index range)`.
+fn bands(rects: &[Rect]) -> Vec<(i32, i32, std::ops::Range<usize>)> {
+    let mut v = Vec::new();
+    let mut i = 0;
+    while i < rects.len() {
+        let (y1, y2) = (rects[i].y1, rects[i].y2);
+        let start = i;
+        while i < rects.len() && rects[i].y1 == y1 && rects[i].y2 == y2 {
+            i += 1;
+        }
+        v.push((y1, y2, start..i));
+    }
+    v
+}
+
+/// Merge two sorted, non-overlapping interval lists for one band with `f`, coalescing
+/// horizontally.
+fn merge_band(ra: &[Rect], rb: &[Rect], y1: i32, y2: i32, f: &impl Fn(bool, bool) -> bool, band: &mut Vec<Rect>) {
+    let (mut ia, mut ib) = (0, 0);
+    let mut x = i32::MAX;
+    if let Some(r) = ra.first() {
+        x = x.min(r.x1);
+    }
+    if let Some(r) = rb.first() {
+        x = x.min(r.x1);
+    }
+    loop {
+        while ia < ra.len() && ra[ia].x2 <= x {
+            ia += 1;
+        }
+        while ib < rb.len() && rb[ib].x2 <= x {
+            ib += 1;
+        }
+        if ia == ra.len() && ib == rb.len() {
+            break;
+        }
+        let in_a = ia < ra.len() && ra[ia].x1 <= x;
+        let in_b = ib < rb.len() && rb[ib].x1 <= x;
+        let mut next = i32::MAX;
+        if ia < ra.len() {
+            next = next.min(if in_a { ra[ia].x2 } else { ra[ia].x1 });
+        }
+        if ib < rb.len() {
+            next = next.min(if in_b { rb[ib].x2 } else { rb[ib].x1 });
+        }
+        if f(in_a, in_b) {
+            if let Some(last) = band.last_mut() {
+                if last.x2 == x {
+                    last.x2 = next;
+                    x = next;
+                    continue;
+                }
+            }
+            band.push(Rect { x1: x, y1, x2: next, y2 });
+        }
+        x = next;
     }
 }
 
@@ -320,6 +420,41 @@ mod tests {
             assert_eq!(set(&a.union(&b)), &sa | &sb);
             assert_eq!(set(&a.intersect(&b)), &sa & &sb);
             assert_eq!(set(&a.subtract(&b)), &sa - &sb);
+            // banded invariant: sorted by (y1, x1), bands share y1/y2, no touching rects
+            for reg in [&a, &b, &a.union(&b), &a.subtract(&b), &a.resized(2, 1)] {
+                for w in reg.rects().windows(2) {
+                    let (p, c) = (w[0], w[1]);
+                    assert!((p.y1, p.x1) < (c.y1, c.x1), "order {:?}", reg);
+                    if p.y1 == c.y1 {
+                        assert_eq!(p.y2, c.y2, "band {:?}", reg);
+                        assert!(p.x2 < c.x1, "coalesce {:?}", reg);
+                    }
+                }
+            }
+            // resized == union of grown rects
+            let grown: Vec<Rect> = a.rects().iter().map(|r| Rect { x1: r.x1 - 2, y1: r.y1 - 1, x2: r.x2 + 2, y2: r.y2 + 1 }).collect();
+            assert_eq!(set(&a.resized(2, 1)), set(&Region::from_rects(&grown)));
+        }
+    }
+
+    #[test]
+    fn from_rects_many() {
+        let mut seed = 777u64;
+        let mut rnd = |m: i32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % m as u64) as i32
+        };
+        for _ in 0..50 {
+            let v: Vec<Rect> = (0..40).map(|_| Rect::new(rnd(60), rnd(60), rnd(15) + 1, rnd(15) + 1)).collect();
+            let fast = Region::from_rects(&v);
+            let mut slow = Region::new();
+            for r in &v {
+                slow = slow.union(&Region::from_rect(*r));
+            }
+            assert_eq!(fast, slow);
+            assert_eq!(set(&fast).len() as i64, fast.area());
         }
     }
 }

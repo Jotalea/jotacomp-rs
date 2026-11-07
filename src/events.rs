@@ -27,7 +27,11 @@ impl Session {
 
     /// `ev_handle` (`event.c:668-753`)
     pub fn ev_handle(&mut self, ev: Event) {
-        self.queue_redraw();
+        // The C queues a redraw for every event. A PropertyNotify only matters when it flags
+        // an update (then `pending_updates` queues the frame), so it is left out here.
+        if !matches!(ev, Event::PropertyNotify(_)) {
+            self.queue_redraw();
+        }
         if !matches!(ev, Event::DamageNotify(_)) {
             log::trace!("event {ev:?}");
         }

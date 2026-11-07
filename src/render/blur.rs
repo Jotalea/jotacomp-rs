@@ -39,7 +39,7 @@ struct BlurPass {
 pub struct BlurContext {
     down: BlurPass,
     up: BlurPass,
-    textures: Vec<glow::Texture>,
+    pub(super) textures: Vec<glow::Texture>,
     fbos: Vec<glow::Framebuffer>,
     sizes: Vec<(i32, i32)>,
     fb_width: i32,
@@ -124,7 +124,8 @@ fn fmt_g7(v: f32) -> String {
 impl BlurContext {
     /// `gl_create_blur_context` + `gl_create_dual_kawase_blur_context`
     pub unsafe fn new(gl: &glow::Context, profile: Profile, projection: &[f32; 16]) -> Result<BlurContext, GlError> {
-        let iterations = config::BLUR_ITERATIONS as usize;
+        let (iterations, expand) = config::blur_params(profile == Profile::Compat21);
+        let iterations = iterations as usize;
         let (down_prog, up_prog) = match profile {
             Profile::Core33 => {
                 let down_prog = create_program(gl, &[super::shaders::VERTEX_SHADER], &[&frag_down(config::BLUR_OFFSET)], &[])?;
@@ -195,8 +196,8 @@ impl BlurContext {
             sizes: vec![(0, 0); iterations],
             fb_width: 0,
             fb_height: 0,
-            resize_width: config::BLUR_EXPAND.0,
-            resize_height: config::BLUR_EXPAND.1,
+            resize_width: expand.0,
+            resize_height: expand.1,
             geom,
         })
     }
@@ -318,7 +319,7 @@ impl Renderer {
     /// composed. `reg_out` is the screen region to recompute; the down passes read it
     /// expanded by `resize_*`.
     pub fn blur_into(&mut self, target: &BlurTarget, origin: (i32, i32), reg_out: &Region) {
-        if self.blur_ctx.is_none() {
+        if self.blur_ctx.as_ref().map_or(true, |c| c.textures.is_empty()) {
             return;
         }
         let (fb_w, fb_h) = (self.width, self.height);

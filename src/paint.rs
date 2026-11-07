@@ -398,7 +398,7 @@ impl Session {
         let mut dmg = damage.clone();
         let mut inputs = Region::new();
         let mut outs = HashMap::new();
-        if !config::BLUR_METHOD_ACTIVE || self.opts.no_effects {
+        if !config::BLUR_METHOD_ACTIVE || self.opts.no_effects || !self.renderer.as_ref().unwrap().blur_enabled() {
             return (dmg, inputs, outs);
         }
         let (bw, bh) = self.renderer.as_ref().unwrap().blur_expand();
@@ -536,7 +536,7 @@ impl Session {
                 m.old_win_image.is_some() || m.old_image_is_live,
             )
         };
-        if config::BLUR_METHOD_ACTIVE && !self.opts.no_effects {
+        if config::BLUR_METHOD_ACTIVE && !self.opts.no_effects && self.renderer.as_ref().unwrap().blur_enabled() {
             self.blur_window(k, reg_paint_in_bound, blur_out);
         }
         if opacity * 255.0 < 1.0 {

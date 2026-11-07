@@ -94,6 +94,18 @@ pub const BLUR_ITERATIONS: i32 = 5;
 pub const BLUR_OFFSET: f32 = 4.5;
 /// `expand = (1 << iterations) * 2 * ceil(offset) + 1` = 321, as (width, height)
 pub const BLUR_EXPAND: (i32, i32) = (321, 321);
+/// Deviation (performance): iterations on the OpenGL 2.1 fallback (Mali-400/450, GMA,
+/// R300). Each iteration is a full pass over the blurred area on fill-rate-bound hardware;
+/// 3 is strength ~6 (`generate_dual_kawase_params`). 0 disables the blur there.
+pub const BLUR_ITERATIONS_COMPAT: i32 = 3;
+
+/// Iterations and reach for a profile (`gl_create_dual_kawase_blur_context`,
+/// `backend_common.c:396-454`): expand `= (1 << iterations) * 2 * ceil(offset) + 1`.
+pub fn blur_params(compat: bool) -> (i32, (i32, i32)) {
+    let it = if compat { BLUR_ITERATIONS_COMPAT } else { BLUR_ITERATIONS };
+    let expand = (1 << it) * 2 * BLUR_OFFSET.ceil() as i32 + 1;
+    (it, (expand, expand))
+}
 pub const BLUR_BACKGROUND_FRAME: bool = false;
 
 // --- general

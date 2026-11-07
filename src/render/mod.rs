@@ -877,6 +877,11 @@ impl Renderer {
         }
     }
 
+    /// Whether this profile's blur does anything (`BLUR_ITERATIONS_COMPAT = 0` turns it off).
+    pub fn blur_enabled(&self) -> bool {
+        self.blur_ctx.as_ref().is_some_and(|b| !b.textures.is_empty())
+    }
+
     /// `glx_buffer_age`: -1 when unusable.
     pub fn buffer_age(&self) -> i32 {
         if !self.has_buffer_age {
