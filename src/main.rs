@@ -135,7 +135,15 @@ fn run(s: &mut Session) -> Result<(), String> {
             Err(e) => return Err(format!("X connection error: {e}")),
         }
         let now = get_time_ms();
-        let mut timeout: i64 = if s.redraw_needed || s.animation_timer_active || gpu_busy { 0 } else { next_dpms - now };
+        let mut timeout: i64 = if s.redraw_needed || gpu_busy {
+            0
+        } else if s.animation_timer_active {
+            // Redirected, `present` paces the animation; unredirected nothing does, and the C
+            // spins at 100 % CPU until it settles. Step it at ~60 Hz instead.
+            if s.redirected { 0 } else { 16 }
+        } else {
+            next_dpms - now
+        };
         if let Some(t) = s.fade_timer {
             timeout = timeout.min(t - now);
         }

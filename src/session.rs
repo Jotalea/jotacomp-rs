@@ -1108,6 +1108,10 @@ impl Session {
         if config::INACTIVE_OPACITY_OVERRIDE && !m.focused {
             opacity = config::INACTIVE_OPACITY;
         }
+        // 1e-6 absorbs a `_NET_WM_WINDOW_OPACITY` of 0.99 stored as a u32 (0.98999999…)
+        if opacity >= config::OPACITY_SOLID_THRESHOLD - 1e-6 {
+            opacity = 1.0;
+        }
         opacity
     }
 

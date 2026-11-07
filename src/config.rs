@@ -67,6 +67,12 @@ pub const ENABLE_FADING_NEXT_TAG: bool = false;
 pub const INACTIVE_OPACITY: f64 = 0.9;
 pub const ACTIVE_OPACITY: f64 = 0.99;
 pub const INACTIVE_OPACITY_OVERRIDE: bool = false;
+/// Deviation (performance): an opacity target at or above this is rounded up to 1.0. With
+/// `active-opacity = 0.99` the C treats every focused window as translucent (`WMODE_TRANS`),
+/// which disables unredirection for fullscreen games, blurs the whole screen behind them for
+/// a 1 % contribution, and defeats occlusion culling for everything underneath. 0.99 and 1.0
+/// are indistinguishable on screen (0.01 × 255 = 2.5 levels). Set to `1.01` to disable.
+pub const OPACITY_SOLID_THRESHOLD: f64 = 0.99;
 /// `frame-opacity` unset → default 1.0 (`src/config.c`)
 pub const FRAME_OPACITY: f64 = 1.0;
 pub const DETECT_CLIENT_OPACITY: bool = true;
