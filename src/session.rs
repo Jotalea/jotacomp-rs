@@ -1276,9 +1276,15 @@ impl Session {
             self.release_img(img);
         }
     }
+    /// Releases the mask and the blur cache: both are invalidated by the same events.
     pub fn win_release_mask(&mut self, k: WinKey) {
         if let Some(img) = self.mw(k).mask_image.take() {
             self.release_img(img);
+        }
+        if let Some(t) = self.mw(k).blur_target.take() {
+            if let Some(r) = self.renderer.as_mut() {
+                r.release_blur_target(t);
+            }
         }
     }
     /// `win_release_images` (`win.c:401-418`)

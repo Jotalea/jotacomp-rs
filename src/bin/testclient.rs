@@ -46,6 +46,9 @@ struct Opts {
     /// emulate `i3 restart`: reparent the client to root, destroy the frame, then build a
     /// new frame and reparent the client into it
     reparent_cycle_after_ms: Option<u64>,
+    /// repaint a 32×32 square at (8,8) in alternating colours every N ms: a steady,
+    /// small damage source like a blinking cursor or a clock
+    blink_ms: Option<u64>,
 }
 
 fn parse() -> Opts {
@@ -73,6 +76,7 @@ fn parse() -> Opts {
         bypass_compositor: false,
         gtk_frame_extents: false,
         reparent_cycle_after_ms: None,
+        blink_ms: None,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -116,6 +120,7 @@ fn parse() -> Opts {
             "--gtk-frame-extents" => o.gtk_frame_extents = true,
             "--reparent-cycle-after-ms" => o.reparent_cycle_after_ms = next(&mut i).parse().ok(),
             "--bypass-compositor" => o.bypass_compositor = true,
+            "--blink-ms" => o.blink_ms = next(&mut i).parse().ok(),
             "--resize-after-ms" => o.resize_after_ms = next(&mut i).parse().ok(),
             "--resize-to" => {
                 let v = next(&mut i);
@@ -280,6 +285,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("0x{win:08x}");
     }
     let start = Instant::now();
+    let blink_gc = conn.generate_id()?;
+    if o.blink_ms.is_some() {
+        conn.create_gc(blink_gc, win, &CreateGCAux::new().foreground(0xffffff))?;
+    }
+    let mut blinks: u64 = 0;
     let mut unmapped = false;
     let mut remapped = false;
     let mut resized = false;
@@ -348,6 +358,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 conn.map_window(if o.framed { parent } else { win })?;
                 conn.flush()?;
                 remapped = true;
+            }
+        }
+        if let Some(b) = o.blink_ms {
+            let due = now.as_millis() as u64 / b;
+            if due > blinks {
+                blinks = due;
+                let c = if blinks % 2 == 0 { 0xffffff } else { 0x000000 };
+                conn.change_gc(blink_gc, &ChangeGCAux::new().foreground(c))?;
+                conn.poly_fill_rectangle(win, blink_gc, &[Rectangle { x: 8, y: 8, width: 32, height: 32 }])?;
+                conn.flush()?;
             }
         }
         if let Some(ev) = conn.poll_for_event()? {

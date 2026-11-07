@@ -163,6 +163,8 @@ pub struct ManagedWin {
     /// pixmap is not about to be re-fetched the "old" image is simply the live one.
     pub old_image_is_live: bool,
     pub mask_image: Option<Image>,
+    /// cached blur result (`render::blur::BlurTarget`); released with the mask
+    pub blur_target: Option<crate::render::blur::BlurTarget>,
     pub damage: Damage,
     pub ever_damaged: bool,
     pub pixmap_damaged: bool,
@@ -252,6 +254,7 @@ impl ManagedWin {
             old_win_image: None,
             old_image_is_live: false,
             mask_image: None,
+            blur_target: None,
             damage,
             ever_damaged: false,
             pixmap_damaged: false,

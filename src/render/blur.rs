@@ -50,6 +50,17 @@ pub struct BlurContext {
     geom: [Geometry; 2],
 }
 
+/// A window's cached dual-Kawase result in window-local coordinates (`y_inverted`, like a
+/// mask). The C blurs straight into the back buffer over the whole paint region every frame,
+/// which with partial repaints means reading pixels beyond the paint region that already
+/// hold the previous frame's final composite (the window itself leaks into its own blur).
+/// With the cache, `blur_into` recomputes only the part whose inputs are inside the freshly
+/// painted region and `compose` draws the rest from the cache.
+pub struct BlurTarget {
+    pub img: Image,
+    fbo: glow::Framebuffer,
+}
+
 // `FRAG_SHADER_DOWN` / `FRAG_SHADER_UP` (`blur.c:694-709`, `750-771`) with `%.7g` of the
 // offset substituted; `4.5` prints as `4.5`.
 fn frag_down(offset: f32) -> String {
@@ -253,8 +264,60 @@ impl Renderer {
         }
     }
 
-    /// `gl_blur` → `gl_blur_impl` with source = back texture, target = back fbo.
-    pub fn blur(&mut self, opacity: f64, mask: Option<&Image>, mask_dst: (i32, i32), reg_blur: &Region) {
+    /// Allocate a `BlurTarget` of `w × h` for a window.
+    pub fn new_blur_target(&mut self, w: i32, h: i32) -> Result<BlurTarget, GlError> {
+        // SAFETY: context current.
+        unsafe {
+            let gl = &self.gl;
+            let texture = new_texture(gl, self.profile)?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, w, h, 0, GL_BGRA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            let fbo = gl.create_framebuffer().map_err(GlError)?;
+            gl.bind_framebuffer(self.fb_target, Some(fbo));
+            gl.framebuffer_texture_2d(self.fb_target, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
+            let ok = gl.check_framebuffer_status(self.fb_target) == glow::FRAMEBUFFER_COMPLETE;
+            gl.bind_framebuffer(self.fb_target, None);
+            if !ok {
+                gl.delete_framebuffer(fbo);
+                gl.delete_texture(texture);
+                return Err(GlError(format!("blur target framebuffer incomplete ({w}×{h})")));
+            }
+            self.check("new_blur_target");
+            Ok(BlurTarget {
+                img: Image {
+                    texture,
+                    width: w,
+                    height: h,
+                    y_inverted: true,
+                    has_alpha: true,
+                    glxpixmap: 0,
+                    pixmap: 0,
+                    owned: false,
+                    opacity: 1.0,
+                    dim: 0.0,
+                    color_inverted: false,
+                    corner_radius: 0.0,
+                    border_width: 0,
+                    max_brightness: 1.0,
+                },
+                fbo,
+            })
+        }
+    }
+
+    pub fn release_blur_target(&mut self, t: BlurTarget) {
+        // SAFETY: the FBO belongs to this context.
+        unsafe { self.gl.delete_framebuffer(t.fbo) };
+        self.release_image(t.img);
+    }
+
+    /// `gl_blur` → `gl_blur_impl`, source = back texture, with the final up pass written into
+    /// `target` (window-local coordinates, origin `origin`) instead of the back buffer, at
+    /// opacity 1 and without a mask: opacity and mask are applied when the target is
+    /// composed. `reg_out` is the screen region to recompute; the down passes read it
+    /// expanded by `resize_*`.
+    pub fn blur_into(&mut self, target: &BlurTarget, origin: (i32, i32), reg_out: &Region) {
         if self.blur_ctx.is_none() {
             return;
         }
@@ -285,40 +348,48 @@ impl Renderer {
             }
         }
         let ctx = self.blur_ctx.as_ref().unwrap();
-        let reg_blur_resized = reg_blur.resized(ctx.resize_width, ctx.resize_height);
-        let extent = reg_blur.extents();
+        let reg_blur_resized = reg_out.resized(ctx.resize_width, ctx.resize_height);
         let extent_resized = reg_blur_resized.extents();
-        if extent.empty() {
-            return;
-        }
-        let rects = reg_blur.rects();
+        let rects = reg_out.rects();
         let rects_resized = reg_blur_resized.rects();
         if rects.is_empty() || rects_resized.is_empty() {
             return;
         }
         let extent_height = extent_resized.y2 - extent_resized.y1;
-        let mut coord = std::mem::take(&mut self.coord_buf);
-        let mut indices = std::mem::take(&mut self.index_buf);
-        x_rect_to_coords(rects, (extent_resized.x1, extent_resized.y1), extent_height, fb_h, fb_h, false, &mut coord, &mut indices);
-        let mut coord_r = Vec::new();
-        let mut indices_r = Vec::new();
+        // geom[1]: the expanded region in screen space, for the down passes and the
+        // intermediate up passes (`x_rect_to_coords` as in the C)
+        let mut coord_r = std::mem::take(&mut self.coord_buf);
+        let mut indices_r = std::mem::take(&mut self.index_buf);
         x_rect_to_coords(rects_resized, (extent_resized.x1, extent_resized.y1), extent_height, fb_h, fb_h, false, &mut coord_r, &mut indices_r);
-        let nelems = [indices.len() as i32, indices_r.len() as i32];
+        // geom[0]: `reg_out` with positions in window-local, top-down coordinates (the
+        // target is `y_inverted`, like `make_mask`'s) and absolute GL screen coordinates as
+        // texture coordinates (`texorig` is 0 for this pass)
+        let mut coord_l: Vec<i32> = Vec::with_capacity(rects.len() * 16);
+        let mut indices_l: Vec<u32> = Vec::with_capacity(rects.len() * 6);
+        let (ox, oy) = origin;
+        for (i, r) in rects.iter().enumerate() {
+            let (cy1, cy2) = (fb_h - r.y1, fb_h - r.y2);
+            let (lx1, ly1, lx2, ly2) = (r.x1 - ox, r.y1 - oy, r.x2 - ox, r.y2 - oy);
+            coord_l.extend_from_slice(&[lx1, ly1, r.x1, cy1, lx2, ly1, r.x2, cy1, lx2, ly2, r.x2, cy2, lx1, ly2, r.x1, cy2]);
+            let u = (i * 4) as u32;
+            indices_l.extend_from_slice(&[u, u + 1, u + 2, u + 2, u + 3, u]);
+        }
+        let nelems = [indices_l.len() as i32, indices_r.len() as i32];
 
-        let geom = self.blur_ctx.as_ref().unwrap().geom;
+        let geom = ctx.geom;
         unsafe {
             let gl = &self.gl;
-            for (g, (c, ix)) in [(geom[0], (&coord, &indices)), (geom[1], (&coord_r, &indices_r))] {
+            for (g, (c, ix)) in [(geom[0], (&coord_l, &indices_l)), (geom[1], (&coord_r, &indices_r))] {
                 g.bind_for_upload(gl);
                 let bytes: Vec<u8> = c.iter().flat_map(|v| v.to_ne_bytes()).collect();
-                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STATIC_DRAW);
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STREAM_DRAW);
                 let bytes: Vec<u8> = ix.iter().flat_map(|v| v.to_ne_bytes()).collect();
-                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &bytes, glow::STATIC_DRAW);
+                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &bytes, glow::STREAM_DRAW);
                 Geometry::set_layout(gl, true);
             }
         }
-        self.coord_buf = coord;
-        self.index_buf = indices;
+        self.coord_buf = coord_r;
+        self.index_buf = indices_r;
 
         // gl_dual_kawase_blur
         let ctx = self.blur_ctx.as_ref().unwrap();
@@ -352,46 +423,38 @@ impl Renderer {
             }
             let up = &ctx.up;
             gl.use_program(Some(up.prog));
-            gl.uniform_2_f32(up.texorig.as_ref(), extent_resized.x1 as f32, dst_y_fb_coord as f32);
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.default_mask_texture));
+            gl.active_texture(glow::TEXTURE0);
+            gl.uniform_1_i32(up.mask_tex.as_ref(), 1);
+            gl.uniform_2_f32(up.mask_offset.as_ref(), 0.0, 0.0);
+            gl.uniform_1_i32(up.mask_inverted.as_ref(), 0);
+            gl.uniform_1_f32(up.mask_corner_radius.as_ref(), 0.0);
+            gl.uniform_1_f32(up.opacity.as_ref(), 1.0);
+            if compat {
+                set_mask_geometry(gl, up.mask_size.as_ref(), up.mask_has_border.as_ref(), None);
+            }
             for i in (0..iterations).rev() {
                 scale_factor >>= 1;
                 let src = ctx.textures[i];
                 let (tw, th) = ctx.sizes[i];
-                gl.active_texture(glow::TEXTURE0);
                 gl.bind_texture(glow::TEXTURE_2D, Some(src));
-                gl.active_texture(glow::TEXTURE1);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.default_mask_texture));
-                gl.uniform_1_i32(up.mask_tex.as_ref(), 1);
-                gl.uniform_2_f32(up.mask_offset.as_ref(), 0.0, 0.0);
-                gl.uniform_1_i32(up.mask_inverted.as_ref(), 0);
-                gl.uniform_1_f32(up.mask_corner_radius.as_ref(), 0.0);
-                if compat {
-                    set_mask_geometry(gl, up.mask_size.as_ref(), up.mask_has_border.as_ref(), None);
-                }
                 let n;
                 let g;
                 if i > 0 {
                     g = geom[1];
                     n = nelems[1];
+                    gl.uniform_2_f32(up.texorig.as_ref(), extent_resized.x1 as f32, dst_y_fb_coord as f32);
                     gl.bind_framebuffer(self.fb_target, Some(ctx.fbos[i - 1]));
-                    gl.draw_buffer(glow::COLOR_ATTACHMENT0);
-                    gl.uniform_1_f32(up.opacity.as_ref(), 1.0);
                 } else {
-                    if let Some(m) = mask {
-                        gl.active_texture(glow::TEXTURE1);
-                        gl.bind_texture(glow::TEXTURE_2D, Some(m.texture));
-                        gl.uniform_1_i32(up.mask_inverted.as_ref(), m.color_inverted as i32);
-                        gl.uniform_1_f32(up.mask_corner_radius.as_ref(), m.corner_radius as f32);
-                        gl.uniform_2_f32(up.mask_offset.as_ref(), mask_dst.0 as f32, (fb_h - mask_dst.1 - m.height) as f32);
-                        if compat {
-                            set_mask_geometry(gl, up.mask_size.as_ref(), up.mask_has_border.as_ref(), Some(m));
-                        }
-                    }
                     g = geom[0];
                     n = nelems[0];
-                    gl.bind_framebuffer(self.fb_target, Some(self.back_fbo));
-                    gl.uniform_1_f32(up.opacity.as_ref(), opacity as f32);
+                    gl.uniform_2_f32(up.texorig.as_ref(), 0.0, 0.0);
+                    gl.bind_framebuffer(self.fb_target, Some(target.fbo));
+                    // raw values into the cache; the window's opacity is applied at compose
+                    gl.blend_func(glow::ONE, glow::ZERO);
                 }
+                gl.draw_buffer(glow::COLOR_ATTACHMENT0);
                 g.bind_for_draw(gl, true);
                 gl.uniform_1_f32(up.scale.as_ref(), scale_factor as f32);
                 gl.uniform_2_f32(up.pixel_norm.as_ref(), 1.0 / tw as f32, 1.0 / th as f32);
@@ -402,6 +465,7 @@ impl Renderer {
                 }
                 gl.draw_elements(glow::TRIANGLES, n, glow::UNSIGNED_INT, 0);
             }
+            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, None);

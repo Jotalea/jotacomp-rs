@@ -23,8 +23,9 @@ pub struct Perf {
     gpu_us: Vec<i64>,
     /// time spent in `wait_previous_frame` since the last report
     pub wait_us: i64,
-    /// fraction of the screen presented, in 1/1000
-    damage_permille: Vec<i64>,
+    /// fraction of the screen painted / presented, in 1/1000
+    paint_permille: Vec<i64>,
+    present_permille: Vec<i64>,
     /// frames that went through `paint_all`
     frames: usize,
     /// `draw_callback` runs that painted nothing (no damage)
@@ -73,11 +74,13 @@ impl Perf {
             self.preprocess_us.push(d);
         }
     }
-    pub fn after_submit(&mut self, damage_area: i64, screen_area: i64) {
+    pub fn after_submit(&mut self, paint_area: i64, present_area: i64, screen_area: i64) {
         if self.enabled {
             let d = self.lap();
             self.submit_us.push(d);
-            self.damage_permille.push(if screen_area > 0 { damage_area * 1000 / screen_area } else { 0 });
+            let pm = |a: i64| if screen_area > 0 { a * 1000 / screen_area } else { 0 };
+            self.paint_permille.push(pm(paint_area));
+            self.present_permille.push(pm(present_area));
         }
     }
     pub fn after_present(&mut self, gpu_ns: Option<u64>) {
@@ -101,7 +104,7 @@ impl Perf {
         log::info!(
             "perf: {:.1} fps over {:.1}s ({} frames, {} idle wakeups, {} grabs, {} damage fetches); \
              per frame µs p50/p99: updates {}/{} preprocess {}/{} submit {}/{} present {}/{} gpu {}/{}; \
-             gpu wait {:.1} ms total; damage p50/p99 {:.1}%/{:.1}%",
+             gpu wait {:.1} ms total; painted p50/p99 {:.1}%/{:.1}%, presented {:.1}%/{:.1}%",
             fps,
             secs,
             self.frames,
@@ -119,15 +122,18 @@ impl Perf {
             pct(&mut self.gpu_us, 0.5),
             pct(&mut self.gpu_us, 0.99),
             self.wait_us as f64 / 1000.0,
-            pct(&mut self.damage_permille, 0.5) as f64 / 10.0,
-            pct(&mut self.damage_permille, 0.99) as f64 / 10.0,
+            pct(&mut self.paint_permille, 0.5) as f64 / 10.0,
+            pct(&mut self.paint_permille, 0.99) as f64 / 10.0,
+            pct(&mut self.present_permille, 0.5) as f64 / 10.0,
+            pct(&mut self.present_permille, 0.99) as f64 / 10.0,
         );
         self.updates_us.clear();
         self.preprocess_us.clear();
         self.submit_us.clear();
         self.present_us.clear();
         self.gpu_us.clear();
-        self.damage_permille.clear();
+        self.paint_permille.clear();
+        self.present_permille.clear();
         self.wait_us = 0;
         self.frames = 0;
         self.skipped = 0;
