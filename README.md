@@ -17,6 +17,21 @@ Mesa's `lima` driver on X11. Set `JOTACOMP_GL_COMPAT=1` to force the fallback on
 `MESA_GL_VERSION_OVERRIDE=2.1 MESA_GLSL_VERSION_OVERRIDE=120` makes Mesa itself behave like a
 2.1 driver. The log line `profile: Core33` / `profile: Compat21` says which path is active.
 
+## performance
+
+Everything is drawn into a persistent offscreen texture: only the pixels that changed are
+repainted, each blurred window keeps its blur result in a texture and recomputes only the part
+whose inputs changed, and a GPU fence replaces picom's `glFinish` so the event loop keeps
+running while a game or an encoder owns the GPU. `PERFORMANCE.md` has the audit; `NOTES.md` §3
+(17–28) lists what differs from picom.
+
+- `--perf` or `JOTACOMP_PERF=1` logs per-frame timings (CPU stages, GPU time, server grabs,
+  damage fetches, painted / presented fraction of the screen) every 120 frames.
+- `JOTACOMP_GL_DEBUG=1` checks `glGetError` after every draw (a pipeline sync each; off by default).
+- The compositor asks for `SCHED_RR` and falls back to `nice -10`; both need a limit in
+  `/etc/security/limits.conf` (`rtprio` / `nice`) or `CAP_SYS_NICE`. The log says what it got.
+- `tests/perf-scene.sh` renders fixed scenes in Xephyr for screenshot comparison between builds.
+
 ## fork history
 
 jotacomp-rs (jotalea) is a rust rewrite of jotacomp (jotalea)

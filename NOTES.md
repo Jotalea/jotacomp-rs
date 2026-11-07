@@ -222,6 +222,63 @@ GLX on Xorg, so the same code path serves Mali-400/450.
 16. **Unsafe code lives in two modules**: `ffi/` (Xlib/GLX) and `render/` (every `glow` call is
     `unsafe fn`). Both are documented with their invariants.
 
+Deviations 17–27 are the `perf` branch (see `PERFORMANCE.md` for the audit they answer). Each
+one was checked against the previous build with `tests/perf-scene.sh` on Xephyr/llvmpipe; all
+are pixel-identical on `Core33` unless noted.
+
+17. **A fence after `glXSwapBuffers`, not `glFinish`** (`render/mod.rs` `present`,
+    `wait_previous_frame`). The C blocks the whole event loop until the GPU has drained, which
+    on a GPU shared with a game or an encoder means waiting behind their work. The fence keeps
+    the one-frame-in-flight rule; the main loop waits on it 1 ms at a time and handles events
+    in between. `glFinish` remains the fallback without `GL_ARB_sync`.
+18. **Opacity targets ≥ `OPACITY_SOLID_THRESHOLD` (0.99) become 1.0** (`win_calc_opacity_target`).
+    With `active-opacity = 0.99` the C treats every focused window as `WMODE_TRANS`: a
+    fullscreen game is never unredirected, gets a full blur behind it for a 1 % contribution,
+    and nothing beneath it is culled. Visible difference: ≤ 2.5 of 255 levels on the focused
+    window. The fullscreen scene unredirects; the C composites it.
+19. **Blur damage expansion is per blurred window** (`paint.rs` `blur_expand`), not the whole
+    damage grown by `expand × painted windows` twice (`backend.c:176-204`), which made any
+    damage a full-screen repaint. Damage within `expand` of a blurred window changes that
+    window's blur output within `expand` of it (presented) and reads `expand` further (painted).
+20. **Only the current frame's damage is painted; the buffer-age-accumulated region (or the
+    whole screen, when the age is unknown) is only presented** (`get_damage`). The back texture
+    is persistent, so the C's repaint of the accumulated region was redundant. Without
+    `GLX_EXT_buffer_age` the C repainted the whole screen every frame.
+21. **Wallpaper and windows are clipped to `reg_visible`** (plus the blur-input region). The C
+    computes `reg_visible` and ignores it in the GL backend.
+22. **Each blurred window caches its blur result** (`render::blur::BlurTarget`): `blur_into`
+    recomputes the part whose inputs lie inside the freshly painted region and `compose` draws
+    the cache with the opacity and corner SDF. The C blurs into the back buffer over the whole
+    paint region, reading beyond it from pixels that already hold the previous frame's final
+    composite (the window leaks into its own blur; only invisible when everything is repainted).
+    Plain rounded windows no longer get a mask texture (the C made one for every window with
+    a radius); shaped windows still do. Blur passes at opacity 0 are skipped.
+23. **`pending_updates` is set only when a `PropertyNotify` flags something** (the C set it for
+    every one, so a browser's `_NET_WM_USER_TIME` update cost a server grab on the next frame);
+    `ungrab_server` no longer round-trips; a bare `PropertyNotify` does not queue a frame;
+    `win_on_win_size_change` no longer sets it (its callers refresh images themselves), which
+    removes a grab per animation frame. `_GTK_FRAME_EXTENTS@:c` is read from the per-window
+    cache of deviation 9 (the C fetched it on every `win_on_factor_change`); the three cached
+    properties are requested together. `find_toplevel` is a map lookup.
+24. **`DamageNotify` is resolved just before the frame** (`process_damage`): all
+    subtract+fetch requests go out at once, replies are read afterwards. Windows that are not
+    painted (off-screen, hidden tags) get their damage cleared without a fetch and are damaged
+    whole when they become visible (`to_paint` change), as before.
+25. **Scheduling**: `SCHED_RR 1`, else `nice -10`, else nothing (logged). picom does the same.
+26. **`BLUR_ITERATIONS_COMPAT` (3) on the 2.1 fallback**, 5 on Core33. Visible: the blur is
+    lighter on Mali/GMA-class hardware. `0` disables it there. The `expand` follows.
+27. **The window interior is drawn by a trivial program** (`WIN_SHADER_SIMPLE_FRAG`: texel ×
+    opacity); the full shader (SDF, border colour, brightness texel) only runs on the corner
+    squares and the border band, where `default_post_processing` is not the identity. Only for
+    unstretched images, so the first-rect lerp of deviation 1 is unchanged.
+28. **Unredirected animations step at ~60 Hz** instead of spinning (§7's tail quirk, while
+    unredirected only; redirected, `present` paces them as before).
+
+Not from the C at all: `--perf` / `JOTACOMP_PERF=1` logs per-frame timings (CPU stages, a
+`GL_ARB_timer_query` GPU time read a frame later, grabs, damage fetches, painted/presented
+fraction) every 120 frames; `JOTACOMP_GL_DEBUG=1` restores the `glGetError` sweep after every
+draw (each one is a pipeline sync on threaded drivers, so it is off by default).
+
 ## 4. Things deliberately NOT ported (dead in this configuration)
 Shadows and shadow shaders; brightness/`max-brightness` path; dim; invert-color; custom window
 shaders; legacy backends and `vsync.c`; D-Bus; `ANIM_PREV_TAG`/`ANIM_SPECIAL_MINIMIZE`/`ANIM_FADE`

@@ -1,5 +1,31 @@
 # Performance audit: why jotacomp drops frames under load
 
+## Status (branch `perf`)
+
+| item | state | commit |
+|---|---|---|
+| 0 measure | done: `--perf` / `JOTACOMP_PERF=1`, GPU timer query | fence/perf |
+| 1.1 opacity 0.99 → solid, unredirect | done (`OPACITY_SOLID_THRESHOLD`) | opacity |
+| 1.2 local blur damage expansion | done, per blurred window | paint |
+| 1.3 skip invisible blur / iterations per profile | done (opacity 0 skipped; `BLUR_ITERATIONS_COMPAT`) | paint, region |
+| 1.4 clip to `reg_visible` | done | paint |
+| 1.5 specialised window shader | done (interior program; rim keeps the full shader) | render |
+| 1.6 masks only for shaped windows; no per-frame grab | done (blur cache replaces the mask for rounding) | paint, x |
+| 1.7 present copy | not done | — |
+| — paint only the current damage (found later: without buffer age the C repainted everything) | done, with the per-window blur cache | paint |
+| 2.1 fence instead of `glFinish` | done | render |
+| 2.2 EGL high-priority context (+ GLES 2) | not done | — |
+| 2.3 scheduling priority | done (`SCHED_RR` → `nice -10` → log) | x |
+| 2.4 vblank-relative pacing | partly: no frame for bare `PropertyNotify`; no pacing | region |
+| 3.1 batched damage fetches, skip unpainted windows | done | x |
+| 3.2 no grab for irrelevant properties; cached props; `find_toplevel` map | done | x |
+| 3.3 region algorithm | done (band merge, O(n+m)) | region |
+| 3.4 `glGetError` only on request, `STREAM_DRAW` | done; binding churn not touched | fence/perf |
+
+Every change is a separate commit, verified pixel-identical to the previous build with
+`tests/perf-scene.sh` on Xephyr. Numbers from the user's real GPU (buffer age, vsync) are still
+needed: Xephyr/llvmpipe has no buffer age, so it cannot show the steady-state gain.
+
 Audited on `gl21-compat` @ `e16dc5e`. Reference machine: Intel Iris Xe (TGL GT2, Mesa iris), 8 threads,
 one 1920×1080@60 panel. The iGPU **shares both GPU time and memory bandwidth** with the game, OBS,
 the browser and the CPU. Each full-screen pass the compositor makes is bandwidth taken from all of them.
