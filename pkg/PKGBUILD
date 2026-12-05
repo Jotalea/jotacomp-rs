@@ -1,7 +1,7 @@
 # Maintainer: Jotalea
 # Static-config X11 compositor: Rust port of the jotacomp picom fork with picom.conf compiled in.
 pkgname=jotacomp
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc="X11 compositor with the jotacomp picom fork's behaviour and its picom.conf compiled in"
 arch=('x86_64')
