@@ -536,6 +536,20 @@ impl Session {
                 m.old_win_image.is_some() || m.old_image_is_live,
             )
         };
+        // Software GL copies the pixmap when it is bound, so a damaged window would keep
+        // showing the contents it had at that moment.
+        {
+            let m = self.wins[k].m.as_mut().unwrap();
+            if m.pixmap_damaged {
+                m.pixmap_damaged = false;
+                let r = self.renderer.as_mut().unwrap();
+                if r.copies_pixmaps() {
+                    if let Some(img) = m.win_image.as_ref() {
+                        r.refresh_image(img);
+                    }
+                }
+            }
+        }
         if config::BLUR_METHOD_ACTIVE && !self.opts.no_effects && self.renderer.as_ref().unwrap().blur_enabled() {
             self.blur_window(k, reg_paint_in_bound, blur_out);
         }

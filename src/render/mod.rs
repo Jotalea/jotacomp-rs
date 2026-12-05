@@ -190,6 +190,9 @@ pub struct Renderer {
     release_tex_image: ffi::PfnReleaseTexImageExt,
     has_buffer_age: bool,
     is_nvidia: bool,
+    /// texture-from-pixmap copies the pixmap at bind time (software GL: llvmpipe in a VM)
+    /// instead of sharing its storage, so damaged windows must be bound again
+    copy_tfp: bool,
     /// `glGetGraphicsResetStatusARB`; `None` when GL_ARB_robustness is absent, in which case
     /// the C's `gl_device_status` also always reports DEVICE_STATUS_NORMAL
     /// (`gl_common.c:1365-1373`).
@@ -401,6 +404,14 @@ impl Renderer {
         unsafe {
             let vendor = gl.get_parameter_string(glow::VENDOR);
             let is_nvidia = vendor == "NVIDIA Corporation";
+            let copy_tfp = {
+                let r = gl.get_parameter_string(glow::RENDERER).to_lowercase();
+                ["llvmpipe", "softpipe", "swrast"].iter().any(|n| r.contains(n))
+                    || std::env::var_os("JOTACOMP_REBIND_PIXMAP").is_some_and(|v| v == "1")
+            };
+            if copy_tfp {
+                log::info!("software GL: re-binding window pixmaps on damage");
+            }
             log::info!(
                 "GL vendor: {vendor}, renderer: {}, version: {}, profile: {profile:?}",
                 gl.get_parameter_string(glow::RENDERER),
@@ -661,6 +672,7 @@ impl Renderer {
                 release_tex_image,
                 has_buffer_age: has_ext(&exts, "GLX_EXT_buffer_age"),
                 is_nvidia,
+                copy_tfp,
                 get_reset_status,
                 width,
                 height,
@@ -868,6 +880,27 @@ impl Renderer {
                 border_width: 0,
                 max_brightness: 1.0,
             })
+        }
+    }
+
+    /// Whether a bound pixmap is a snapshot that `refresh_image` has to renew after damage.
+    pub fn copies_pixmaps(&self) -> bool {
+        self.copy_tfp
+    }
+
+    /// Bind the pixmap to its texture again, picking up its current contents. Only needed
+    /// where texture-from-pixmap copies (`copies_pixmaps`); with a GPU the texture shares
+    /// the pixmap's storage and this would be wasted work.
+    pub fn refresh_image(&mut self, img: &Image) {
+        if img.glxpixmap == 0 {
+            return;
+        }
+        // SAFETY: img was created by this renderer; context current.
+        unsafe {
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(img.texture));
+            (self.release_tex_image)(self.dpy, img.glxpixmap, ffi::GLX_FRONT_LEFT_EXT);
+            (self.bind_tex_image)(self.dpy, img.glxpixmap, ffi::GLX_FRONT_LEFT_EXT, std::ptr::null());
+            self.gl.bind_texture(glow::TEXTURE_2D, None);
         }
     }
 
